@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 
 from opencosmo.units import UnitConvention
-from opencosmo.units.handler import make_unit_handler_from_unit_strings
+from opencosmo.units.handler import make_unit_handler_from_unit_specs
 
 if TYPE_CHECKING:
     import astropy.units as u
@@ -365,7 +365,7 @@ class PowerSpectrum:
             # The stored arrays are read-only, so slices and views of them can be
             # handed out without copying.
             data[f"{PREFIX}{name}"] = spectrum
-        data = self._unit_handler.apply_units(data, unit_kwargs={})
+        data = self._unit_handler.apply_raw_units(data, unit_kwargs={})
         data = {name.removeprefix(PREFIX): value for name, value in data.items()}
         if return_error:
             data |= compute_error(data, self.n_modes)
@@ -420,7 +420,7 @@ def read_power_spectrum(target: DatasetTarget) -> PowerSpectrum:
     """Read the /power_spectrum group of a discovered power spectrum file."""
     group = target.group["power_spectrum"]
     names = [name for name in target.column_names if name.startswith(PREFIX)]
-    unit_handler = make_unit_handler_from_unit_strings(
+    unit_handler = make_unit_handler_from_unit_specs(
         target.column_units, target.header, UnitConvention.COMOVING
     )
     return PowerSpectrum(
@@ -447,7 +447,7 @@ def _read_only(array: np.ndarray) -> np.ndarray:
 def _apply_units(
     unit_handler: UnitHandler, name: str, values: np.ndarray
 ) -> np.ndarray | u.Quantity:
-    return unit_handler.apply_units({name: values}, unit_kwargs={})[name]
+    return unit_handler.apply_raw_units({name: values}, unit_kwargs={})[name]
 
 
 def _resolve_components(
