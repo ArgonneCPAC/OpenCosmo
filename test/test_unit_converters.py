@@ -26,10 +26,10 @@ def test_comoving_physical_roundtrip_log_quantity():
     linear = np.array([10.0, 100.0]) * u.Mpc**2
     logged = np.log10(linear.value) * u.DexUnit(u.Mpc**2)
 
-    physical = comoving_to_physical(logged, scale_factor)
+    physical = comoving_to_physical(logged, scale_factor, 2)
     assert physical.unit == u.DexUnit(u.Mpc**2)
-    expected = comoving_to_physical(linear, scale_factor)
+    expected = comoving_to_physical(linear, scale_factor, 2)
     assert np.allclose(physical.value, np.log10(expected.value))
 
-    comoving = physical_to_comoving(physical, scale_factor, u.DexUnit(u.Mpc**2))
+    comoving = physical_to_comoving(physical, scale_factor, 2)
     assert np.allclose(comoving.value, logged.value)
