@@ -1,1 +1,0 @@
-Fixed re-writing a file whose header was read from the layout cache, which failed when the file carried an operation history. Operation history recorded by ``evaluate`` and by ``with_new_columns`` with in-memory data is now preserved across writes instead of being replaced by an error entry. The history is now available as ``header.log`` and is stored at ``/header/log``.
