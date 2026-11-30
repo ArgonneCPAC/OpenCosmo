@@ -210,3 +210,40 @@ def test_after_unordered_take_rows(halo_properties_path, tmp_path, monkeypatch):
     np.testing.assert_array_equal(actual["taken_position"], np.arange(len(rows)))
     # Raw columns were read through plans built for the canonical index
     assert planned_reads and set(planned_reads) == {len(rows)}
+
+
+def test_log_is_a_header_child(halo_properties_path, tmp_path):
+    import h5py
+
+    path = tmp_path / "logged.hdf5"
+    write(path, oc.open(halo_properties_path).take(5, at="start"))
+
+    with h5py.File(path) as file:
+        assert "header/log/entries" in file
+        assert "log" not in file["header/file"]
+    assert "log" not in type(oc.open(path).header.file).model_fields
+
+
+def test_log_round_trips_unreplayable_entries(halo_properties_path, tmp_path):
+    first = tmp_path / "first.hdf5"
+    second = tmp_path / "second.hdf5"
+
+    def doubled_mass(fof_halo_mass):
+        return fof_halo_mass * 2
+
+    ds = oc.open(halo_properties_path).take(5, at="start")
+    ds = ds.evaluate(doubled_mass, insert=True)
+    ds = ds.with_new_columns(arr=np.arange(5))
+    write(first, ds)
+
+    reopened = oc.open(first)
+    write(second, reopened.take(2, at="start"))
+
+    log = oc.open(second).header.log
+    assert log is not None
+    assert [entry.kind for entry in log] == [
+        "take",
+        "evaluate",
+        "with_data_columns",
+        "take",
+    ]

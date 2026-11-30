@@ -496,3 +496,29 @@ class TestCacheDirSelection:
         chosen = get_directory_write_cache_dir(data_dir)
         assert chosen is not None
         assert chosen != shared
+
+
+def test_cached_header_log_round_trips(tmp_path: Path, test_data) -> None:
+    import opencosmo as oc
+    from opencosmo.io.discover import discover_all
+
+    src = test_data.snapshot.primary.halo_properties
+    a = tmp_path / "a.hdf5"
+    b = tmp_path / "b.hdf5"
+    c = tmp_path / "c.hdf5"
+
+    oc.write(a, oc.open(src).take(20, at="start"))
+    oc.write(b, oc.open(a))
+    # Warm the layout cache so the next open reads the header from it
+    discover_all([b], comm=None)
+    cached_header = discover_all([b], comm=None)[0].groups[0].header
+    assert cached_header.log is not None
+    assert [entry.model_dump() for entry in cached_header.log] == [
+        {"kind": "take", "n": 20, "at": "start", "mode": "local"}
+    ]
+    repr(cached_header.log[0])
+
+    oc.write(c, oc.open(b).take(3, at="start"))
+    log = oc.open(c).header.log
+    assert log is not None
+    assert [entry.model_dump()["n"] for entry in log] == [20, 3]

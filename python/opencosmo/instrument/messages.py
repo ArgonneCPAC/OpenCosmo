@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from typing import ClassVar, Literal
+from typing import Annotated, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from opencosmo.serde import DatasetWithNewColumnsMessage
+from opencosmo.serde import DatasetMessage, DatasetWithNewColumnsMessage
 
 
 class DatasetEvaluateMessage(BaseModel):
@@ -37,3 +37,12 @@ class DatasetWithDataColumnsMessage(BaseModel):
     method: ClassVar[str] = "with_new_columns"
     call: DatasetWithNewColumnsMessage
     data_columns: tuple[str, ...]
+
+
+type LogEntry = Annotated[
+    DatasetMessage | DatasetEvaluateMessage | DatasetWithDataColumnsMessage,
+    Field(discriminator="kind"),
+]
+"""Any entry that can appear in a dataset's operation log."""
+
+LOG_ENTRIES: TypeAdapter[list[LogEntry]] = TypeAdapter(list[LogEntry])
