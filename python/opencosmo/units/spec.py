@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TypedDict
 
-COMOVING_FLAG_ATTR = "unit_is_comoving"
+COMOVING_FLAG_ATTR = "is_comoving"
 """HDF5 column attribute indicating whether lengths in the unit are comoving.
 Absent means True. Set it to False for proper (non-comoving) quantities."""
 

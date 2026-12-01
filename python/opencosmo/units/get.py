@@ -53,8 +53,10 @@ class UnitApplicator:
         converters: dict[UnitConvention, Callable],
         invserse_converters: dict[UnitConvention, Callable],
         prefactor: float | None = None,
+        is_comoving: bool = True,
     ):
         self.__units = units
+        self.__is_comoving = is_comoving
         self.__base_convention = base_convention
         self.__converters = converters
         self.__inv_converters = invserse_converters
@@ -73,7 +75,8 @@ class UnitApplicator:
             units[UnitConvention.PHYSICAL] = base_unit
         if base_convention == UnitConvention.SCALEFREE:
             units[UnitConvention.COMOVING] = base_unit
-        return UnitApplicator(units, base_convention, {}, {})
+        # Static columns never scale, so they are written as non-comoving.
+        return UnitApplicator(units, base_convention, {}, {}, is_comoving=False)
 
     @classmethod
     def from_unit(
@@ -99,8 +102,17 @@ class UnitApplicator:
             prefactor = None
 
         return UnitApplicator(
-            units, base_convention, trans, inv_trans, prefactor=prefactor
+            units,
+            base_convention,
+            trans,
+            inv_trans,
+            prefactor=prefactor,
+            is_comoving=is_comoving,
         )
+
+    @property
+    def is_comoving(self) -> bool:
+        return self.__is_comoving
 
     @property
     def base_unit(self):

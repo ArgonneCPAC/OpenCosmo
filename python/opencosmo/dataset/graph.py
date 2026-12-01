@@ -87,6 +87,34 @@ def evaluate_producers(
     return outputs
 
 
+def get_derived_comoving(
+    producers: Mapping[UUID, ConstructedColumn | RawColumn],
+    is_comoving: Mapping[str, bool],
+    units: Mapping[str, UnitValue],
+) -> dict[str, bool]:
+    """
+    Infer whether each unitful derived column is comoving. A derived column is
+    non-comoving only when every unitful input is non-comoving. Mixed or unknown
+    inputs fall back to comoving, since Astropy cannot tell the two apart.
+
+    ``is_comoving`` holds the flags of existing unitful columns, and ``units`` the
+    units of the derived columns.
+    """
+    known = dict(is_comoving)
+    new_flags: dict[str, bool] = {}
+    for uuid in get_dependency_graph(producers).order():
+        producer = producers[uuid]
+        if isinstance(producer, RawColumn):
+            continue
+        input_flags = [known[n] for n in sorted(producer.requires_names) if n in known]
+        flag = not input_flags or any(input_flags)
+        for name in producer.produces:
+            if units.get(name) is not None:
+                known[name] = flag
+                new_flags[name] = flag
+    return new_flags
+
+
 def get_derived_units(
     producers: Mapping[UUID, ConstructedColumn | RawColumn],
     units: Mapping[str, UnitValue],

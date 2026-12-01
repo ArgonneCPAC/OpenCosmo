@@ -122,6 +122,15 @@ class UnitHandler:
         } | self.__column_conversions
 
     @cached_property
+    def comoving_flags(self) -> dict[str, bool]:
+        """Whether the lengths in each unitful column's unit are comoving."""
+        return {
+            key: app.is_comoving
+            for key, app in self.__applicators.items()
+            if app.base_unit is not None
+        }
+
+    @cached_property
     def unitless_columns(self):
         return {key for key, app in self.__applicators.items() if app.base_unit is None}
 
@@ -140,12 +149,18 @@ class UnitHandler:
             self.__column_conversions,
         )
 
-    def with_new_columns(self, **columns: u.UnitBase):
-        new_applicators = {}
-        for colname, unit in columns.items():
-            new_applicators[colname] = UnitApplicator.from_unit(
-                unit, self.__base_convention, self.__cosmology
+    def with_new_columns(
+        self, units: Mapping[str, UnitValue], is_comoving: Mapping[str, bool]
+    ):
+        new_applicators = {
+            colname: UnitApplicator.from_unit(
+                unit,
+                self.__base_convention,
+                self.__cosmology,
+                is_comoving.get(colname, True),
             )
+            for colname, unit in units.items()
+        }
         return UnitHandler(
             self.__base_convention,
             self.__current_convention,

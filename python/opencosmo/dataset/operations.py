@@ -676,6 +676,7 @@ def make_schema(state: DatasetState, path: str, canonical: bool = True) -> Schem
         state.log,
         derived_data,
         written_uuid(path),
+        state.unit_handler.comoving_flags,
         path.split("/")[-1],
     )
     return schema

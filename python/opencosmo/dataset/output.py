@@ -13,6 +13,7 @@ from opencosmo.io.schema import (
     make_schema,
 )
 from opencosmo.io.writer import ColumnCombineStrategy, ColumnWriter, NumpySource
+from opencosmo.units.spec import COMOVING_FLAG_ATTR
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -70,6 +71,18 @@ def build_derived_writers(
             data_schema.columns[name] = writer
 
 
+def __write_comoving_flags(data_schema: Schema, comoving_flags: dict[str, bool]):
+    """
+    Mark non-comoving columns. Comoving is the default, so the attribute is only
+    written for comoving columns when a stale copied attribute must be overridden.
+    """
+    for name in sorted(set(comoving_flags).intersection(data_schema.columns)):
+        writer = data_schema.columns[name]
+        is_comoving = comoving_flags[name]
+        if not is_comoving or COMOVING_FLAG_ATTR in writer.attrs:
+            writer.update_attrs({COMOVING_FLAG_ATTR: is_comoving})
+
+
 def make_dataset_schema(
     producers: Sequence[ConstructedColumn | RawColumn],
     raw_data_handler: DataHandler,
@@ -82,6 +95,7 @@ def make_dataset_schema(
     log: Sequence[LogEntry] | None,
     derived_data: dict,
     dataset_uuid: UUID,
+    comoving_flags: dict[str, bool],
     name: str | None = None,
 ) -> Schema:
     columns = set(columns_to_uuid.keys())
@@ -97,6 +111,7 @@ def make_dataset_schema(
         data_schema,
         cached_data_schema,
     )
+    __write_comoving_flags(data_schema, comoving_flags)
 
     new_data_attributes = data_schema.attributes | {
         "uuid": str(dataset_uuid),
