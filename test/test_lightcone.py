@@ -57,7 +57,7 @@ def test_open_lightcone_with_map_and_make_cutouts(
     assert lightcone.map_columns == ["ksz", "tsz"]
 
     lightcone = lightcone.take_rows(np.array([0, 1], dtype=np.int64))
-    results = list(lightcone.cutouts(size=5 * u.arcmin, npix=16))
+    results = list(lightcone.cutouts(angular_size=5 * u.arcmin, npix=16))
 
     assert len(results) == len(lightcone) == 2
     for row, cutout in results:

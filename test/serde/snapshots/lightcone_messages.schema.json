@@ -647,16 +647,6 @@
           "title": "Allow Overwrite",
           "type": "boolean"
         },
-        "columns": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Expression"
-          },
-          "propertyNames": {
-            "$ref": "#/$defs/Keyword"
-          },
-          "title": "Columns",
-          "type": "object"
-        },
         "descriptions": {
           "anyOf": [
             {
@@ -689,6 +679,16 @@
           ],
           "title": "Mode",
           "type": "string"
+        },
+        "new_columns": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Expression"
+          },
+          "propertyNames": {
+            "$ref": "#/$defs/Keyword"
+          },
+          "title": "New Columns",
+          "type": "object"
         }
       },
       "title": "LightconeWithNewColumnsMessage",
