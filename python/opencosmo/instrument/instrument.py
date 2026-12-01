@@ -18,14 +18,14 @@ if TYPE_CHECKING:
     import h5py
     from _typeshed import DataclassInstance
     from mpi4py import MPI
-    from pydantic import BaseModel
 
+    from opencosmo.instrument.messages import LogEntry
     from opencosmo.io.schema import Schema
 
 
 class Loggable(Protocol):
     @property
-    def log(self) -> Sequence[BaseModel]: ...
+    def log(self) -> Sequence[LogEntry]: ...
 
 
 def __is_recording(state: object) -> bool:
@@ -33,7 +33,7 @@ def __is_recording(state: object) -> bool:
 
 
 def instrument_call(
-    serializer: Callable[..., BaseModel], drop: str | Iterable[str] | None = None
+    serializer: Callable[..., LogEntry], drop: str | Iterable[str] | None = None
 ):
     drop_columns = {"state"}
     if isinstance(drop, str):
@@ -78,7 +78,7 @@ def instrument_call(
     return make_wrapped_function
 
 
-def record_call[T: DataclassInstance](state: T, new_state: T, entry: BaseModel) -> T:
+def record_call[T: DataclassInstance](state: T, new_state: T, entry: LogEntry) -> T:
     """Return ``new_state`` with ``state``'s log plus ``entry``.
 
     The log is rebuilt from the input state, so entries recorded by nested
@@ -86,36 +86,60 @@ def record_call[T: DataclassInstance](state: T, new_state: T, entry: BaseModel) 
     """
     if not __is_recording(state):
         return new_state
-    log: Sequence[BaseModel] = cast("Loggable", state).log
+    log: Sequence[LogEntry] = cast("Loggable", state).log
     return replace(new_state, log=[*log, entry])
 
 
-def read_log(file: h5py.File | h5py.Group) -> Sequence[BaseModel] | None:
-    from opencosmo import Dataset
-    from opencosmo.serde import parse_message
+LOG_GROUP = "header/log"  # sibling of header/file, not an attribute block
+LOG_ENTRIES_PATH = f"{LOG_GROUP}/entries"
 
-    if "header/file/log/entries" not in file:
+
+def parse_log(entries: Iterable[str | bytes]) -> list[LogEntry] | None:
+    """Parse JSON-encoded log entries into their message models.
+
+    Returns ``None`` (with a warning) if any entry is not a known log message,
+    e.g. a file written by a newer version of OpenCosmo, so that an
+    unreadable history never prevents the data itself from being opened.
+    """
+    from pydantic import ValidationError
+
+    from opencosmo.instrument.messages import LOG_ENTRIES
+
+    try:
+        return LOG_ENTRIES.validate_python([json.loads(entry) for entry in entries])
+    except ValidationError as error:  # pydantic reports invalid input by raising
+        warn(f"Could not parse the operation log, it will be dropped: {error}")
         return None
-    log_list = file["header/file/log/entries"]
+
+
+def dump_log(log: Sequence[LogEntry]) -> list[str]:
+    """Encode log entries as JSON strings, the inverse of :func:`parse_log`."""
+    return [entry.model_dump_json() for entry in log]
+
+
+def read_log(file: h5py.File | h5py.Group) -> list[LogEntry] | None:
+    if LOG_ENTRIES_PATH not in file:
+        return None
+    log_list = file[LOG_ENTRIES_PATH]
     if not log_list:
         return None
-    entries = [parse_message(Dataset, json.loads(le)) for le in log_list[:]]
-    return entries
+    return parse_log(log_list[:])
 
 
-def make_log_schema(log: list[BaseModel]):
+def write_log(file: h5py.File | h5py.Group, log: Sequence[LogEntry]) -> None:
+    group = file.require_group(LOG_GROUP)
+    if log:
+        group.create_dataset("entries", data=np.array(dump_log(log), dtype="S"))
+
+
+def make_log_schema(log: Sequence[LogEntry]) -> Schema:
     if not log:
         # METADATA rather than EMPTY, so ranks with and without history can
         # be compared by the updater instead of failing the schema type check
         return make_schema("log", FileEntry.METADATA, updater=log_schema_updater)
-    json_entries = []
-
-    for entry in log:
-        json_entries.append(entry.model_dump_json())
-
     columns = {
         "entries": ColumnWriter.from_numpy_array(
-            np.array(json_entries, dtype="S"), ColumnCombineStrategy.EXACT
+            np.array(dump_log(log), dtype="S"), ColumnCombineStrategy.EXACT
         )
     }
     return make_schema(

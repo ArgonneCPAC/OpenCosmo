@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from opencosmo.handler.protocols import DataCache, DataHandler
     from opencosmo.header import OpenCosmoHeader
     from opencosmo.index import DataIndex
+    from opencosmo.instrument.messages import LogEntry
     from opencosmo.io.iopen import DatasetTarget
     from opencosmo.spatial.protocols import Region, SpatialIndex
     from opencosmo.units.handler import UnitHandler
@@ -58,7 +59,7 @@ class DatasetState:
     column_map: dict[str, UUID]
     open_kwargs: dict[str, Any]
     sort_key: tuple[str, bool, bool] | None
-    log: list | None
+    log: list[LogEntry] | None
 
     def __post_init__(self):
         self.cache.register_column_group(id(self), self.column_map)

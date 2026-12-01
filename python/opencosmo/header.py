@@ -21,7 +21,13 @@ from opencosmo.dtypes import (
 )
 from opencosmo.dtypes.units import apply_units
 from opencosmo.file import broadcast_read, file_reader, file_writer
-from opencosmo.instrument import make_log_schema, read_log
+from opencosmo.instrument import (
+    make_log_schema,
+    parse_log,
+    read_log,
+    write_log,
+)
+from opencosmo.instrument.instrument import dump_log
 from opencosmo.io.schema import FileEntry, add_metadata, empty_schema
 from opencosmo.io.writer import ColumnCombineStrategy, ColumnWriter
 from opencosmo.spatial.builders import from_model
@@ -29,12 +35,13 @@ from opencosmo.spatial.region import combine
 from opencosmo.units import UnitConvention
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
     from mpi4py import MPI
     from pydantic import BaseModel
 
+    from opencosmo.instrument.messages import LogEntry
     from opencosmo.io.schema import Schema
     from opencosmo.spatial.protocols import Region
 
@@ -71,12 +78,14 @@ class OpenCosmoHeader:
         optional_origin_parameters: dict[str, BaseModel],
         dtype_parameters: dict[str, BaseModel],
         unit_convention: UnitConvention = UnitConvention.SCALEFREE,
+        log: Sequence[LogEntry] | None = None,
     ):
         self.__file_pars = file_pars
         self.__required_origin_parameters = required_origin_parameters
         self.__optional_origin_parameters = optional_origin_parameters
         self.__dtype_parameters = dtype_parameters
         self.unit_convention = unit_convention
+        self.__log = None if log is None else tuple(log)
 
     def __eq__(self, other):
         return (
@@ -84,6 +93,7 @@ class OpenCosmoHeader:
             and self.__required_origin_parameters == other.__required_origin_parameters
             and self.__optional_origin_parameters == other.__optional_origin_parameters
             and self.__dtype_parameters == other.__dtype_parameters
+            and self.__log == other.__log
         )
 
     def __dir__(self):
@@ -99,6 +109,7 @@ class OpenCosmoHeader:
             self.__optional_origin_parameters,
             self.__dtype_parameters,
             convention,
+            self.__log,
         )
 
     @cached_property
@@ -150,29 +161,25 @@ class OpenCosmoHeader:
         else:
             region_model = None
         new_file_pars = self.__file_pars.model_copy(update={"region": region_model})
-        new_header = OpenCosmoHeader(
+        return OpenCosmoHeader(
             new_file_pars,
             self.__required_origin_parameters,
             self.__optional_origin_parameters,
             self.__dtype_parameters,
+            log=self.__log,
         )
-        return new_header
 
-    def append_log(self, log: list[BaseModel] | None):
-        if self.file.log is None and log is None:
+    def append_log(self, log: Sequence[LogEntry] | None) -> OpenCosmoHeader:
+        if self.__log is None and log is None:
             return self
-
-        current_log = self.file.log or []
-        incoming_log = log or []
-        new_log = current_log + incoming_log
-        new_file_pars = self.__file_pars.model_copy(update={"log": new_log})
-        new_header = OpenCosmoHeader(
-            new_file_pars,
+        return OpenCosmoHeader(
+            self.__file_pars,
             self.__required_origin_parameters,
             self.__optional_origin_parameters,
             self.__dtype_parameters,
+            self.unit_convention,
+            (*(self.__log or ()), *(log or ())),
         )
-        return new_header
 
     def with_parameter(self, key: str, value: Any):
         """
@@ -191,6 +198,7 @@ class OpenCosmoHeader:
             self.__required_origin_parameters,
             self.__optional_origin_parameters,
             new_dtype_parameters,
+            log=self.__log,
         )
 
     def with_parameters(self, updates: dict[str, Any]):
@@ -202,15 +210,8 @@ class OpenCosmoHeader:
         return new_header
 
     def dump(self) -> Schema:
-        log = self.__file_pars.log
-
-        if log is not None:
-            file_pars = self.__file_pars.model_copy(update={"log": None})
-        else:
-            file_pars = self.__file_pars
-
         to_write = chain(
-            [("file", file_pars)],
+            [("file", self.__file_pars)],
             self.__required_origin_parameters.items(),
             self.__optional_origin_parameters.items(),
             self.__dtype_parameters.items(),
@@ -224,8 +225,8 @@ class OpenCosmoHeader:
         file_schema = schema.children["file"]
 
         schema.children["file"] = file_schema._replace(updater=combine_header_regions)
-        if log is not None:
-            schema.children["file"].children["log"] = make_log_schema(log)
+        if self.__log is not None:
+            schema.children["log"] = make_log_schema(self.__log)
 
         return schema
 
@@ -238,6 +239,8 @@ class OpenCosmoHeader:
         )
         for path, data in to_write:
             write_header_attributes(file, path, data)
+        if self.__log is not None:
+            write_log(file, self.__log)
 
     @property
     def file(self) -> FileParameters:
@@ -247,6 +250,14 @@ class OpenCosmoHeader:
         its data type.
         """
         return self.__file_pars
+
+    @property
+    def log(self) -> tuple[LogEntry, ...] | None:
+        """
+        The operations that produced this data from the original source, in the
+        order they were applied, or ``None`` if no history was recorded.
+        """
+        return self.__log
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe representation of this header.
@@ -286,6 +297,7 @@ class OpenCosmoHeader:
                 self.__optional_origin_parameters
             ),
             "dtype_parameters": _model_block(self.__dtype_parameters),
+            "log": None if self.__log is None else dump_log(self.__log),
         }
 
     @classmethod
@@ -399,12 +411,14 @@ class OpenCosmoHeader:
             else:
                 dtype_parameters[key] = model_type.model_validate(payload)
 
+        raw_log = data.get("log")
         return cls(
             file_pars,
             required_origin_parameters,
             optional_origin_parameters,
             dtype_parameters,
             unit_convention,
+            None if raw_log is None else parse_log(raw_log),
         )
 
 
@@ -510,8 +524,6 @@ def read_header_undecorated(
     """
     try:
         file_parameters = read_header_attributes(file, "file", FileParameters)
-        log = read_log(file)
-        file_parameters = file_parameters.model_copy(update={"log": log})
     except KeyError as e:
         raise KeyError(
             "File header is malformed. Are you sure it is an OpenCosmo file?\n "
@@ -537,6 +549,7 @@ def read_header_undecorated(
         optional_origin_params,
         required_dtype_params | optional_dtype_params,
         unit_convention,
+        read_log(file),
     )
     return h
 
