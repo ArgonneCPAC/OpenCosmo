@@ -27,9 +27,10 @@ import astropy.cosmology.units as cu
 
 unit = u.Mpc / cu.littleh
 unit_str = str(unit)
-
 ```
 Note that astropy will parse "h" as *hours"*, so be sure to use "littleh."
+
+By default, any explicit length unit in a column's `unit` attribute is assumed to be comoving and is scaled by the cosmological scale factor $a$ when converting to the `"physical"` unit convention. Columns that represent proper (non-comoving) quantities can opt out of scale-factor scaling by setting the boolean attribute `is_comoving = False` on the HDF5 dataset.
 
 **Description**
 
@@ -52,10 +53,9 @@ Each level group should contain a "start" and a "size" dataset." These correspon
 For example, the first level of an octree contains 8 octants with index 0-7. Accessing the data from octant 3 looks something like this.
 
 ```python
-
 start = file["index"]["level_1"]["start"][3]
 size = file["index"]["level_1"]["size"][3]
-columne = file["data"]["some_column"][start: start + size]
+columne = file["data"]["some_column"][start : start + size]
 ```
 
 The octree uses a z-order curve to assign octants to indices. In level 2 of the octree, the octants that subdivied the 0th octant in level one will be indexed 0->7, while the subidivisions of the 1st octant will be indexex 8->15, and so on.

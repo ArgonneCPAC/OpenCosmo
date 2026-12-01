@@ -53,8 +53,10 @@ class UnitApplicator:
         converters: dict[UnitConvention, Callable],
         invserse_converters: dict[UnitConvention, Callable],
         prefactor: float | None = None,
+        is_comoving: bool = True,
     ):
         self.__units = units
+        self.__is_comoving = is_comoving
         self.__base_convention = base_convention
         self.__converters = converters
         self.__inv_converters = invserse_converters
@@ -73,7 +75,8 @@ class UnitApplicator:
             units[UnitConvention.PHYSICAL] = base_unit
         if base_convention == UnitConvention.SCALEFREE:
             units[UnitConvention.COMOVING] = base_unit
-        return UnitApplicator(units, base_convention, {}, {})
+        # Static columns never scale, so they are written as non-comoving.
+        return UnitApplicator(units, base_convention, {}, {}, is_comoving=False)
 
     @classmethod
     def from_unit(
@@ -99,8 +102,17 @@ class UnitApplicator:
             prefactor = None
 
         return UnitApplicator(
-            units, base_convention, trans, inv_trans, prefactor=prefactor
+            units,
+            base_convention,
+            trans,
+            inv_trans,
+            prefactor=prefactor,
+            is_comoving=is_comoving,
         )
+
+    @property
+    def is_comoving(self) -> bool:
+        return self.__is_comoving
 
     @property
     def base_unit(self):
@@ -173,7 +185,7 @@ def get_unit_applicators_dict(
     units: Mapping[str, UnitValue],
     base_convention: UnitConvention | str,
     cosmology: FlrwCosmology,
-    is_comoving: bool = True,
+    is_comoving: Mapping[str, bool] | None = None,
 ):
     # FileParameters sets use_enum_values=True, so header.file.unit_convention is
     # a plain str at runtime despite its annotation. UnitConvention is a bare Enum
@@ -183,7 +195,10 @@ def get_unit_applicators_dict(
     applicators = {}
     for name, base_unit in units.items():
         applicators[name] = UnitApplicator.from_unit(
-            base_unit, base_convention, cosmology, is_comoving
+            base_unit,
+            base_convention,
+            cosmology,
+            True if is_comoving is None else is_comoving.get(name, True),
         )
     return applicators
 

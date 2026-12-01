@@ -12,7 +12,7 @@ from opencosmo.column.column import (
     EvaluatedColumn,
     RawColumn,
 )
-from opencosmo.dataset.graph import get_derived_units
+from opencosmo.dataset.graph import get_derived_comoving, get_derived_units
 from opencosmo.uuid import get_raw_column_uuid
 
 if TYPE_CHECKING:
@@ -151,11 +151,14 @@ def add_columns(
 
     new_units = get_derived_units(new_producers, new_unit_handler.current_units)
     if new_units:
-        new_unit_handler = new_unit_handler.with_new_columns(**new_units)
+        new_comoving = get_derived_comoving(
+            new_producers, new_unit_handler.comoving_flags, new_units
+        )
+        new_unit_handler = new_unit_handler.with_new_columns(new_units, new_comoving)
 
     if new_in_memory_columns:
         new_unit_handler = validate_in_memory_columns(
-            new_in_memory_columns, unit_handler, ds_length
+            new_in_memory_columns, new_unit_handler, ds_length
         )
         new_in_memory_columns = resort(new_in_memory_columns, sorted_index)
         # Build UUID-keyed data: each in-memory column is owned by its RawColumn producer.
