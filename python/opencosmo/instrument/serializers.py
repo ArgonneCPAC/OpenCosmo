@@ -16,10 +16,12 @@ if TYPE_CHECKING:
         DatasetDropMessage,
         DatasetFilterMessage,
         DatasetSelectMessage,
+        DatasetSortByMessage,
         DatasetTakeMessage,
         DatasetTakeRangeMessage,
         DatasetTakeRowsMessage,
         DatasetWithNewColumnsMessage,
+        DatasetWithUnitsMessage,
     )
 
 
@@ -113,6 +115,25 @@ def serialize_with_new_columns(
     from opencosmo.instrument.messages import DatasetWithDataColumnsMessage
 
     return DatasetWithDataColumnsMessage(call=call, data_columns=data_columns)
+
+
+def serialize_sort_by(column, invert) -> DatasetSortByMessage:
+    from opencosmo import serde
+
+    return serde.DatasetSortByMessage(column=column, invert=invert)
+
+
+def serialize_with_units(convention, conversions, columns) -> DatasetWithUnitsMessage:
+    from opencosmo import serde
+    from opencosmo.serde.live import from_unit
+
+    return serde.DatasetWithUnitsMessage(
+        convention=convention,
+        conversions=None
+        if conversions is None
+        else {from_unit(key): from_unit(value) for key, value in conversions.items()},
+        columns={name: from_unit(unit) for name, unit in columns.items()},
+    )
 
 
 def serialize_take_rows(rows) -> DatasetTakeRowsMessage:

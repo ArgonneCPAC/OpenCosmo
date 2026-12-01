@@ -165,20 +165,20 @@ class LightconeWithNewColumnsMessage(ExpressionModel):
     descriptions: str | dict[str, str] | None = None
     allow_overwrite: StrictBool = False
     mode: Literal["local", "global"] = "global"
-    columns: Annotated[dict[Keyword, Expression], VarKwargs()] = Field(
+    new_columns: Annotated[dict[Keyword, Expression], VarKwargs()] = Field(
         default_factory=dict
     )
 
     @model_validator(mode="after")
-    def check_columns_keywords(self) -> Self:
+    def check_new_columns_keywords(self) -> Self:
         """Reject keywords reserved by the method signature."""
-        reserved_keywords(self.columns, ("descriptions", "allow_overwrite", "mode"))
+        reserved_keywords(self.new_columns, ("descriptions", "allow_overwrite", "mode"))
         return self
 
     @model_validator(mode="after")
     def check_described_columns(self) -> Self:
         """Validate this message with ``described_columns``."""
-        described_columns(self.descriptions, self.columns)
+        described_columns(self.descriptions, self.new_columns)
         return self
 
     def apply(self, target: Lightcone) -> Lightcone:
@@ -187,7 +187,7 @@ class LightconeWithNewColumnsMessage(ExpressionModel):
             self.descriptions,
             self.allow_overwrite,
             self.mode,
-            **{k0: to_column(v0) for k0, v0 in self.columns.items()},
+            **{k0: to_column(v0) for k0, v0 in self.new_columns.items()},
         )
 
 

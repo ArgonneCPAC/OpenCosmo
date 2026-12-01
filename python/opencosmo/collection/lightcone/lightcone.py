@@ -338,7 +338,7 @@ class Lightcone:
         return self.get_data("astropy")
 
     def cutouts(
-        self, size: float | u.Quantity, npix: int = 64
+        self, angular_size: float | u.Quantity, npix: int = 64
     ) -> Generator[tuple[dict[str, float | u.Quantity], fits.HDUList], None, None]:
         """Create square map cutouts centered on the catalog objects.
 
@@ -348,7 +348,7 @@ class Lightcone:
 
         Parameters
         ----------
-        size : float or astropy.units.Quantity
+        angular_size : float or astropy.units.Quantity
             Angular width of each cutout. Values without units are assumed to
             be in degrees. Must be positive.
         npix : int, default=64
@@ -366,11 +366,12 @@ class Lightcone:
         Raises
         ------
         ValueError
-            If no map was opened with the lightcone, if ``size`` has
-            non-angular units, or if ``size`` or ``npix`` is not positive.
+            If no map was opened with the lightcone, if ``angular_size`` has
+            non-angular units, or if ``angular_size`` or ``npix`` is not
+            positive.
         TypeError
-            If ``size`` is not a scalar number or quantity, or ``npix`` is not
-            an integer.
+            If ``angular_size`` is not a scalar number or quantity, or
+            ``npix`` is not an integer.
 
         Notes
         -----
@@ -391,7 +392,7 @@ class Lightcone:
 
         coordinates = lcops.get_data(lcops.select(self.__state, "ra", "dec"))
         centers = SkyCoord(**coordinates)
-        cutouts = mapops.cutouts(self.__state.maps, centers, size, npix=npix)
+        cutouts = mapops.cutouts(self.__state.maps, centers, angular_size, npix=npix)
 
         yield from zip(lcops.rows(self.__state), cutouts)
 
@@ -865,7 +866,7 @@ class Lightcone:
         descriptions: str | dict[str, str] | None = None,
         allow_overwrite: bool = False,
         mode: Literal["local", "global"] = "global",
-        **columns: ConstructedColumn | np.ndarray | u.Quantity,
+        **new_columns: ConstructedColumn | np.ndarray | u.Quantity,
     ) -> Lightcone:
         """
         Create a new dataset with additional columns. These new columns can be derived
@@ -887,7 +888,7 @@ class Lightcone:
             expressions are computed when running under MPI. Defaults to
             ``"global"`` (cross-rank); pass ``"local"`` for per-rank scalars.
 
-        ** columns : opencosmo.Column | np.ndarray | u.quantity
+        ** new_columns : opencosmo.Column | np.ndarray | u.quantity
             The new columns
 
         Returns
@@ -904,7 +905,7 @@ class Lightcone:
                 descriptions,
                 allow_overwrite,
                 mode=mode,
-                **columns,
+                **new_columns,
             )
         )
 

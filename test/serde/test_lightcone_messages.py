@@ -132,7 +132,7 @@ PAYLOADS = [
         "descriptions": {"m2": "doubled"},
         "allow_overwrite": True,
         "mode": "local",
-        "columns": {"m2": DOUBLED},
+        "new_columns": {"m2": DOUBLED},
     },
     {
         "kind": "with_units",
@@ -217,12 +217,12 @@ def test_json_round_trip_and_apply_call_parity(payload):
         ({"kind": "with_units", "columns": {"convention": "kg"}}, "Reserved keyword"),
         ({"kind": "select", "derived_columns": {"": MEAN}}, "at least 1 character"),
         ({"kind": "select", "derived_columns": {"mode": MEAN}}, "Reserved keyword"),
-        ({"kind": "with_new_columns", "columns": {"mode": DOUBLED}}, "Reserved"),
+        ({"kind": "with_new_columns", "new_columns": {"mode": DOUBLED}}, "Reserved"),
         (
             {
                 "kind": "with_new_columns",
                 "descriptions": {"other": "x"},
-                "columns": {"m2": DOUBLED},
+                "new_columns": {"m2": DOUBLED},
             },
             "unknown columns",
         ),
@@ -266,7 +266,7 @@ def test_select_converts_columns_and_reductions():
     "payload",
     [
         {"kind": "select", "derived_columns": {"one": {"kind": "number", "value": 1}}},
-        {"kind": "with_new_columns", "columns": {"m": MEAN}},
+        {"kind": "with_new_columns", "new_columns": {"m": MEAN}},
     ],
 )
 def test_apply_rejects_expressions_of_the_wrong_kind(payload):
@@ -279,7 +279,7 @@ def test_apply_rejects_expressions_of_the_wrong_kind(payload):
 def test_messages_transform_a_lightcone_like_the_api(lightcone):
     payloads = [
         {"kind": "filter", "masks": [MASK]},
-        {"kind": "with_new_columns", "columns": {"m2": DOUBLED}},
+        {"kind": "with_new_columns", "new_columns": {"m2": DOUBLED}},
         {"kind": "select", "columns": [TAG, "m2", MASS]},
         {"kind": "drop", "columns": ["m2"]},
         {"kind": "sort_by", "column": MASS, "invert": True},

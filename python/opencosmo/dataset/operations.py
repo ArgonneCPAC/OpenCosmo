@@ -181,6 +181,7 @@ def drop(state: DatasetState, *columns: str | Iterable[str]):
     return __select(state, all_columns, drop=True)
 
 
+@instrument_call(iss.serialize_sort_by)
 def sort_by(state: DatasetState, column: str | None, invert: bool) -> DatasetState:
     if column is None:
         sort_key = None
@@ -285,7 +286,9 @@ def evaluate_to_dataset(
     allow_overwrite: bool = False,
     **evaluate_kwargs,
 ) -> DatasetState:
-    baseline_state = with_units(state, state.unit_handler.base_convention.value, {})
+    baseline_state = with_units(
+        state, state.unit_handler.base_convention.value, {}, log=False
+    )
     result: dict[str, np.ndarray | u.Quantity] = evaluate(
         baseline_state,
         func,
@@ -319,6 +322,7 @@ def evaluate_to_dataset(
         evaluated,
         state.unit_handler.current_convention.value,
         state.unit_handler.blanket_conversions,
+        log=False,
     )
 
 
@@ -490,7 +494,7 @@ def bound(state: DatasetState, region, select_by, snap: bool = False):
         __take_rows(state, intersects_index, bypass_sort=True), sort_key=None
     )
     if not state.header.file.is_lightcone:
-        check_state = with_units(check_state, "scalefree", {})
+        check_state = with_units(check_state, "scalefree", {}, log=False)
 
     if len(check_state) > 0:
         index_mask = check.check_containment(
@@ -508,6 +512,7 @@ def bound(state: DatasetState, region, select_by, snap: bool = False):
     return dataclasses.replace(new_state, region=check_region)
 
 
+@instrument_call(iss.serialize_with_units)
 def with_units(
     state: DatasetState,
     convention: str | None,

@@ -215,7 +215,9 @@ SPECS: tuple[MessageSpec, ...] = (
         checks={
             "take_range": (Check(symbol(checks.ordered_range), ("start", "end")),),
             "with_new_columns": (
-                Check(symbol(checks.described_columns), ("descriptions", "columns")),
+                Check(
+                    symbol(checks.described_columns), ("descriptions", "new_columns")
+                ),
             ),
             "pixel_search": (Check(symbol(checks.pixel_search), ("pixels", "nside")),),
         },

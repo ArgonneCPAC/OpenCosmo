@@ -394,9 +394,9 @@ def with_new_columns(
     descriptions: str | dict[str, str] | None = None,
     allow_overwrite: bool = False,
     mode: Literal["local", "global"] = "global",
-    **columns: ConstructedColumn | np.ndarray | u.Quantity,
+    **new_columns: ConstructedColumn | np.ndarray | u.Quantity,
 ) -> LightconeState:
-    return add_new_columns(state, columns, descriptions, allow_overwrite, mode)
+    return add_new_columns(state, new_columns, descriptions, allow_overwrite, mode)
 
 
 def add_new_columns(

@@ -64,7 +64,7 @@ lc = lc.select(
   single step (still a `Lightcone`).
 - Spatial queries prune by HEALPix pixel: `bound(region)`, `cone_search(center,
   radius)`, `box_search(p1, p2)`, `pixel_search(pixels, nside=64)`.
-- `cutouts(size, npix=64)` — yield `(metadata, fits.HDUList)` cutouts around
+- `cutouts(angular_size, npix=64)` — yield `(metadata, fits.HDUList)` cutouts around
   each object; requires a HEALPix map opened alongside the lightcone (raises
   `ValueError` otherwise).
 - Standard ops mirror `Dataset` but return `Lightcone`:

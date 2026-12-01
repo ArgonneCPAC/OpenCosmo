@@ -257,7 +257,7 @@ object using its ``ra`` and ``dec`` coordinates:
 
    lightcone = oc.open(*catalog_paths, healpix_map_path)
 
-   for object_row, cutout in lightcone.cutouts(size=5 * u.arcmin, npix=64):
+   for object_row, cutout in lightcone.cutouts(angular_size=5 * u.arcmin, npix=64):
       image = cutout["TSZ"].data
 
 ``size`` is the angular width of the cutout and can be an Astropy quantity such
