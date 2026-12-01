@@ -1,1 +1,1 @@
-Units of m_p now return dimensionless rather.
+The ``m_hydrogen`` unit alias now returns dimensionless instead of the proton mass.

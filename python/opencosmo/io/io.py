@@ -207,7 +207,8 @@ def write(
         The dataset to write.
     overwrite : bool, default = False
         If the file already exists, overwrite it
-
+    compress : bool, default = True
+        If True, compress the written datasets with Blosc.
 
     Raises
     ------
