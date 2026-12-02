@@ -129,7 +129,7 @@ def open_state(
             ),
         )
         assert isinstance(opened, HealpixMapState)
-        healpix_map = opened
+        healpix_map = dataclasses.replace(opened, replicated=True)
 
     return from_dataset_states(leaves, maps=healpix_map, **open_kwargs)
 
@@ -692,12 +692,11 @@ def make_schema(
             {f"{step}_{name}": schema for name, schema in child_schemas.items()}
         )
 
-    comm = get_comm_world()
-    rank = 0 if comm is None else comm.Get_rank()
     if state.maps is not None:
-        healpix_schema = mapops.make_schema(state.maps, f"{path}/healpix_maps")
-        if rank == 0:
-            children["healpix_maps"] = healpix_schema
+        # The map is replicated, so its schema already limits the data to rank 0.
+        children["healpix_maps"] = mapops.make_schema(
+            state.maps, f"{path}/healpix_maps"
+        )
     name = path.split("/")[-1]
     return make_collection_schema(name, FileEntry.LIGHTCONE, children=children)
 
