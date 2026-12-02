@@ -16,6 +16,27 @@ ds.get_data(format: str = "astropy", unpack: bool = True,
   package installed (checked at call time); polars/arrow copy data (slower).
 - Single-column datasets return a bare Column/array/Series unless
   `wrap_single=True`, which forces the multi-column container.
+- `unpack=True` (default) collapses every length-1 value to a scalar, so an
+  ordinary query that happens to return **one row** gives a
+  `dict[str, scalar]`, not a table. `wrap_single` does not prevent this.
+  Scalar-reduction selections return scalars whatever `unpack` is set to.
+
+## Result shapes
+| Rows | Columns | `unpack` | `wrap_single` | astropy result |
+|---|---|---|---|---|
+| any > 1 | > 1 | any | any | `QTable` |
+| any > 1 | 1 | any | `False` | bare `Quantity`/`Column` |
+| any > 1 | 1 | any | `True` | `QTable` |
+| 1 | any | `True` | any | `dict[str, scalar]` |
+| 1 | any | `False` | `True` | `QTable` (1 row) |
+| 1 | 1 | `False` | `False` | bare length-1 `Quantity` |
+| scalar reduction | 1 | any | `False` | bare scalar `Quantity` |
+| scalar reductions | > 1, or 1 with `wrap_single=True` | any | any | `dict[str, scalar Quantity]` |
+
+Row count often depends on the data (filters, bounds), so code that must
+always receive a container should pass `unpack=False, wrap_single=True`.
+Other formats follow the same rules with their own containers (dict, DataFrame,
+Series, ...).
 - The deprecated `output=` kwarg is still accepted with a warning; use `format=`.
 
 ## Type-specific signatures / return shapes
@@ -51,6 +72,10 @@ single = ds.select(
     "fof_halo_mass"
 ).get_data()  # bare Quantity, NOT a table (single column)
 table2 = ds.select("fof_halo_mass").get_data(wrap_single=True)  # forced QTable
+# Always a QTable, even if the filter leaves exactly one row:
+stable = ds.get_data(unpack=False, wrap_single=True)
+# Scalar reduction: bare Quantity regardless of unpack
+m_max = ds.select(m_max=oc.col("fof_halo_mass").max()).get_data()
 
 lc_data = lc.get_data("numpy")  # stacked lightcone (lc from oc.open of step files)
 maps = healpix_map.get_data(
@@ -63,5 +88,8 @@ props = collection["halo_properties"].get_data()
 - `StructureCollection` has no `get_data` — indexing a dataset first is the
   intended pattern.
 - Single-column standard dataset results are unwrapped by default (`wrap_single=True` to avoid). Maps have different unwrapping rules and no `wrap_single` option.
+- One-row results are unpacked into a dict of scalars by default, regardless of
+  `wrap_single`. Pass `unpack=False` whenever a filter, bound, or small sample
+  could leave a single row.
 - A partial `"healpix"` map still allocates full-sky arrays; use `"raw"` or `"healsparse"` when appropriate.
 - `.data` property is deprecated — use `get_data("astropy")`.
