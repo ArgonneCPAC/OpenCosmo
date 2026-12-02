@@ -6,6 +6,7 @@ import logging
 import os
 import sqlite3
 import sys
+import uuid as uuidlib
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
 
     from opencosmo.io.discover import FileLayout
 
+from opencosmo import mpi
 from opencosmo.uuid import get_string_uuid
 
 logger = logging.getLogger(__name__)
@@ -198,8 +200,17 @@ def sort_files_by_cache_dir(file_paths: Iterable[Path]) -> dict[Path, list[Path]
     return dict(files_by_cache_dir)
 
 
-def cache_layouts(layouts: list[FileLayout]) -> None:
+def should_write_cache() -> bool:
     if CACHE_DISABLED:
+        return False
+    if mpi.MPI_DISABLED:
+        # Every rank discovers every file, so only one should write.
+        return mpi.get_launcher_rank() in (None, 0)
+    return True
+
+
+def cache_layouts(layouts: list[FileLayout]) -> None:
+    if not should_write_cache():
         return
 
     layouts_by_path = {layout.path: layout for layout in layouts}
@@ -242,7 +253,8 @@ def write_layouts(
 
         blob = discover.encode_file_layout_blob(layout)
         final_blob_path = cache_dir / f"{uuid}.json"
-        tmp_blob_path = cache_dir / f"{uuid}.json.tmp.{os.getpid()}"
+        # Random suffix: pids are not unique across nodes on a shared filesystem.
+        tmp_blob_path = cache_dir / f"{uuid}.json.tmp.{uuidlib.uuid4().hex}"
         with open(tmp_blob_path, "w", encoding="utf-8") as f:
             json.dump(blob, f)
         os.replace(tmp_blob_path, final_blob_path)

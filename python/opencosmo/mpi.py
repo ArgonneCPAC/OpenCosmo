@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 import traceback
 from contextlib import contextmanager
@@ -48,12 +49,34 @@ def abort_on_error(comm: _MPI.Comm | None) -> Generator[None]:
         raise
 
 
+# Read once at import: some modules pick their MPI code path at import time.
+MPI_DISABLED = os.environ.get("OPENCOSMO_DISABLE_MPI", "") not in ("", "0")
+
+_LAUNCHER_RANK_ENV = (
+    "PMI_RANK",
+    "PMIX_RANK",
+    "OMPI_COMM_WORLD_RANK",
+    "MV2_COMM_WORLD_RANK",
+    "SLURM_PROCID",
+)
+
+
 @cache
 def get_comm_world() -> _MPI.Comm | None:
+    if MPI_DISABLED:
+        return None
     MPI = get_mpi()
     if MPI is None or MPI.COMM_WORLD.Get_size() == 1:
         return None
     return MPI.COMM_WORLD.Dup()
+
+
+def get_launcher_rank() -> int | None:
+    """This process's rank according to the job launcher, without using MPI."""
+    for name in _LAUNCHER_RANK_ENV:
+        if (value := os.environ.get(name, "")).isdigit():
+            return int(value)
+    return None
 
 
 def get_mpi() -> ModuleType | None:
