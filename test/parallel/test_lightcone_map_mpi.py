@@ -20,10 +20,6 @@ if TYPE_CHECKING:
 CUTOUT_SIZE = 5 * u.arcmin
 CUTOUT_NPIX = 16
 SMALL_NSIDE = 128
-WRITE_BUG = (
-    "HealpixMap make_schema sums pixel counts across ranks to decide full-sky "
-    "coverage, which is wrong for a companion map replicated on every rank"
-)
 
 
 @pytest.fixture
@@ -149,14 +145,12 @@ def test_write_bound_lightcone_with_map(lightcone_paths, test_data, per_test_dir
 
 
 @pytest.mark.parallel(nprocs=4)
-@pytest.mark.xfail(strict=True, reason=WRITE_BUG)
 def test_write_full_sky_lightcone_with_map(lightcone_paths, test_data, per_test_dir):
     """A full-sky companion map is written with full-sky metadata.
 
-    The rank pixel counts currently sum to n_ranks * npix, so the map is written
-    with ``full_sky=False`` and a ``region_pixels`` array listing every pixel.
-    The data survive, but for a full-resolution map reopening takes ~10 s
-    instead of well under a second.
+    Summing the replicated map's pixel count across ranks would give
+    n_ranks * npix and write ``full_sky=False`` with a ``region_pixels`` array
+    listing every pixel, which makes reopening a full-resolution map slow.
     """
     import h5py
     import hdf5plugin  # noqa: F401  # registers the compression filters h5py needs
@@ -175,13 +169,12 @@ def test_write_full_sky_lightcone_with_map(lightcone_paths, test_data, per_test_
 
 
 @pytest.mark.parallel(nprocs=4)
-@pytest.mark.xfail(strict=True, reason=WRITE_BUG)
 def test_write_partial_sky_lightcone_with_map(lightcone_paths, test_data, per_test_dir):
     """A partial-sky companion map round-trips with its pixel coverage.
 
-    For a map covering 1/n_ranks of the sky the summed count equals npix, so the
-    map is written as full sky with no ``region_pixels``. The file contradicts
-    itself (``full_sky=True`` with npix/4 rows) and fails to reopen.
+    For a map covering 1/n_ranks of the sky, a cross-rank sum of the replicated
+    pixel count would equal npix and mark the map as full sky without
+    ``region_pixels``, producing a file that cannot be reopened.
     """
     quarter_path = __write_small_map(test_data.healpix_map, per_test_dir, True)
     lightcone = oc.open(*lightcone_paths, quarter_path).select("ra", "dec", "ksz")
@@ -194,3 +187,57 @@ def test_write_partial_sky_lightcone_with_map(lightcone_paths, test_data, per_te
 
     assert written.map is not None
     parallel_assert(np.array_equal(np.sort(written.map.pixels), expected_pixels))
+
+
+@pytest.mark.parallel(nprocs=4)
+def test_write_companion_map_directly(lightcone_paths, test_data, per_test_dir):
+    """Writing ``lightcone.map`` on its own writes each pixel once."""
+    import h5py
+    import hdf5plugin  # noqa: F401  # registers the compression filters h5py needs
+
+    map_path = __write_small_map(test_data.healpix_map, per_test_dir, False)
+    lightcone = oc.open(*lightcone_paths, map_path)
+    assert lightcone.map is not None
+    npix = hp.nside2npix(lightcone.map.nside)
+
+    path = per_test_dir / "companion_map.hdf5"
+    oc.write(path, lightcone.map)
+
+    with h5py.File(path) as f:
+        n_rows = f["data/ksz"].shape[0]
+        full_sky = bool(f["header/map_params"].attrs["full_sky"])
+    parallel_assert(n_rows == npix)
+    parallel_assert(full_sky)
+
+
+@pytest.mark.parallel(nprocs=4)
+def test_companion_map_reductions_are_local(lightcone_paths, test_data, per_test_dir):
+    """Reductions on a replicated map are not summed across ranks."""
+    map_path = __write_small_map(test_data.healpix_map, per_test_dir, False)
+    lightcone = oc.open(*lightcone_paths, map_path)
+    assert lightcone.map is not None
+
+    fraction = lightcone.map.with_new_columns(
+        fraction=oc.col("ksz") / oc.col("ksz").sum()
+    )
+    _, data = fraction.get_data("raw")
+    parallel_assert(np.isclose(np.sum(data["fraction"]), 1.0, rtol=1e-5))
+
+
+@pytest.mark.parallel(nprocs=4)
+def test_companion_map_stays_replicated(lightcone_paths, test_data, per_test_dir):
+    """Transformations of a companion map keep it replicated."""
+    map_path = __write_small_map(test_data.healpix_map, per_test_dir, False)
+    lightcone = oc.open(*lightcone_paths, map_path)
+    assert lightcone.map is not None
+    region = oc.make_cone(SkyCoord(ra=45 * u.deg, dec=10 * u.deg), 5 * u.deg)
+    expected = len(lightcone.map.bound(region).with_resolution(SMALL_NSIDE // 2))
+
+    transformed = lightcone.bound(region).select("ksz").map
+    assert transformed is not None
+    transformed = transformed.with_resolution(SMALL_NSIDE // 2)
+
+    path = per_test_dir / "transformed_map.hdf5"
+    oc.write(path, transformed)
+    written = oc.open(path)
+    parallel_assert(MPI.COMM_WORLD.allreduce(len(written)) == expected)

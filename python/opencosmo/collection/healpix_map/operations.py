@@ -40,7 +40,9 @@ MapFormat = Literal["healsparse", "healpix", "raw"]
 def filter(state: HealpixMapState, *masks: ColumnMask) -> HealpixMapState:
     if not masks:
         return state
-    return __with_dataset(state, dsops.filter(state.dataset, *masks, mode="global"))
+    return __with_dataset(
+        state, dsops.filter(state.dataset, *masks, mode=__reduction_mode(state))
+    )
 
 
 def take(state: HealpixMapState, n: int, at: str) -> HealpixMapState:
@@ -109,7 +111,10 @@ def select(
     **derived_columns: ConstructedColumn,
 ) -> HealpixMapState:
     return __with_dataset(
-        state, dsops.select(state.dataset, *columns, mode="global", **derived_columns)
+        state,
+        dsops.select(
+            state.dataset, *columns, mode=__reduction_mode(state), **derived_columns
+        ),
     )
 
 
@@ -138,7 +143,11 @@ def with_new_columns(
     return __with_dataset(
         state,
         dsops.with_new_columns(
-            state.dataset, descriptions, False, mode="global", **columns
+            state.dataset,
+            descriptions,
+            False,
+            mode=__reduction_mode(state),
+            **columns,
         ),
     )
 
@@ -226,11 +235,22 @@ def with_resolution(state: HealpixMapState, nside: int) -> HealpixMapState:
         new_dataset = replace(new_dataset, sort_key=sort_key)
 
     raw_pixels = None if len(new_pixels) == hp.nside2npix(nside) else new_pixels
-    return HealpixMapState(new_dataset, raw_pixels)
+    return HealpixMapState(new_dataset, raw_pixels, state.replicated)
 
 
 def make_schema(state: HealpixMapState, path: str) -> Schema:
     import healpy as hp
+
+    comm_world = get_comm_world()
+    if state.replicated or comm_world is None:
+        n_pixels = len(state)
+    else:
+        n_pixels = comm_world.allreduce(len(state))
+    full_sky = n_pixels == hp.nside2npix(state.nside)
+
+    if state.replicated and comm_world is not None and comm_world.Get_rank() != 0:
+        # Every rank holds the whole map, so only rank 0 contributes rows.
+        state = take_rows_unsorted(state, np.array([], dtype=np.int64))
 
     # Rows are written in raw order to match the pixels in the header region.
     dataset = dsops.select(replace(state.dataset, sort_key=None), set(state.columns))
@@ -243,10 +263,7 @@ def make_schema(state: HealpixMapState, path: str) -> Schema:
         ds_schema.attributes,
     )
 
-    comm_world = get_comm_world()
-    n_pixels = len(state) if comm_world is None else comm_world.allreduce(len(state))
-
-    if n_pixels != hp.nside2npix(state.nside):
+    if not full_sky:
         new_header = state.header.with_region(state.region).with_parameter(
             "map_params/full_sky", False
         )
@@ -359,3 +376,9 @@ def __make_healpix_maps(
 
 def __with_dataset(state: HealpixMapState, dataset: DatasetState) -> HealpixMapState:
     return replace(state, dataset=dataset)
+
+
+def __reduction_mode(state: HealpixMapState) -> Literal["local", "global"]:
+    # A replicated map is whole on each rank, so a global reduction would
+    # count every pixel once per rank.
+    return "local" if state.replicated else "global"
