@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from opencosmo.column.column import EvaluatedColumn
     from opencosmo.instrument.messages import (
         DatasetEvaluateMessage,
+        DatasetTakeRowsRecord,
         DatasetWithDataColumnsMessage,
     )
     from opencosmo.serde import (
@@ -19,7 +20,6 @@ if TYPE_CHECKING:
         DatasetSortByMessage,
         DatasetTakeMessage,
         DatasetTakeRangeMessage,
-        DatasetTakeRowsMessage,
         DatasetWithNewColumnsMessage,
         DatasetWithUnitsMessage,
     )
@@ -136,11 +136,12 @@ def serialize_with_units(convention, conversions, columns) -> DatasetWithUnitsMe
     )
 
 
-def serialize_take_rows(rows) -> DatasetTakeRowsMessage:
-    from opencosmo import serde
-    from opencosmo.serde.live import from_rows
+def serialize_take_rows(rows) -> DatasetTakeRowsRecord:
+    from opencosmo.index import get_length
+    from opencosmo.instrument.messages import DatasetTakeRowsRecord
 
-    return serde.DatasetTakeRowsMessage(rows=from_rows(rows))
+    # Recording the rows themselves would make the log as large as the selection
+    return DatasetTakeRowsRecord(n_rows=get_length(rows))
 
 
 def serialize_bound(region, select_by) -> DatasetBoundMessage:
