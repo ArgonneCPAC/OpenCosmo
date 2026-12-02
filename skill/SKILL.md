@@ -7,7 +7,7 @@ description: >-
   expressions, cosmology-aware units and metadata, managed evaluation, MPI,
   and supported statistics or visualization integrations.
 metadata:
-  opencosmo-version: "1.4.7"
+  opencosmo-version: "1.5.0-rc1"
 ---
 
 # OpenCosmo analysis
@@ -196,4 +196,4 @@ Paths below are relative to this `SKILL.md`. Load only those needed for the task
 - Are return shapes, matched rows, and collection-specific limitations checked?
 - Under MPI, do **all ranks** enter collectives, even if only root uses the result?
 
-Written for OpenCosmo 1.4.7; check installed signatures if your version differs.
+Written for OpenCosmo 1.5.0-rc1; check installed signatures if your version differs.
