@@ -7,6 +7,7 @@ from typing import (
 )
 from warnings import warn
 
+import numpy as np
 from astropy.coordinates import SkyCoord
 
 import opencosmo as oc
@@ -29,7 +30,6 @@ if TYPE_CHECKING:
     from uuid import UUID
 
     import astropy.units as u
-    import numpy as np
     import numpy.typing as npt
     from annotated_types import Ge
     from astropy.io import fits
@@ -391,7 +391,8 @@ class Lightcone:
             )
 
         coordinates = lcops.get_data(lcops.select(self.__state, "ra", "dec"))
-        centers = SkyCoord(**coordinates)
+        # A single-row lightcone materializes scalar coordinates
+        centers = SkyCoord(**{k: np.atleast_1d(v) for k, v in coordinates.items()})
         cutouts = mapops.cutouts(self.__state.maps, centers, angular_size, npix=npix)
 
         yield from zip(lcops.rows(self.__state), cutouts)

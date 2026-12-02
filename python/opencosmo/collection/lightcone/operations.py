@@ -382,11 +382,23 @@ def drop(state: LightconeState, *columns: str | Iterable[str]) -> LightconeState
         dropped_columns.update({col_group} if isinstance(col_group, str) else col_group)
 
     current_columns = set(state.columns)
-    if missing := dropped_columns.difference(current_columns):
+    map_columns = set() if state.maps is None else set(state.maps.columns)
+    if missing := dropped_columns.difference(current_columns, map_columns):
         raise ValueError(
             f"Tried to drop columns that are not in this dataset: {missing}"
         )
-    return select(state, current_columns - dropped_columns)
+
+    new_maps = state.maps
+    if state.maps is not None and (map_dropped := dropped_columns & map_columns):
+        new_maps = mapops.drop(state.maps, map_dropped)
+
+    new_state = state
+    if lightcone_dropped := dropped_columns & current_columns:
+        # Map columns were handled above, so select only among lightcone columns
+        new_state = select(
+            dataclasses.replace(state, maps=None), current_columns - lightcone_dropped
+        )
+    return dataclasses.replace(new_state, maps=new_maps)
 
 
 def with_new_columns(
