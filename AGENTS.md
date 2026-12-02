@@ -78,7 +78,7 @@ uv run towncrier create <issue_number>.<type>  # Types: feature, bugfix, improve
 
 - Prefer functional code. Make classes immutable whenever possible; user-facing classes must always be immutable. Prefer frozen dataclasses for backend containers.
 - Prefix backend module functions with `__` when they are not used outside their defining module.
-- Avoid over-commenting. Add concise comments only when the logic is not obvious.
+- Avoid over-commenting in internal code. Do not add docstrings to internal functions whose name and signature explain them. Use one-line comments only to explain a non-obvious reason, not to restate what the code does. This does not apply to user-facing functions and methods, which are rendered with autodoc and should follow the docstring style of the existing public API.
 - Do not use class inheritance except where an existing framework requires it, such as Pydantic models.
 - Add type hints to all code. Avoid `Any` whenever a more specific type can be used. Use generics and overloads when appropriate.
 - Target Python 3.12+ syntax. Put annotation-only imports behind `TYPE_CHECKING` unless a framework such as Pydantic requires the object at runtime.
@@ -101,7 +101,8 @@ uv run towncrier create <issue_number>.<type>  # Types: feature, bugfix, improve
 
 - Prefer focused pure tests for planning and validation logic. Use shared fixtures for repository test data and `tmp_path` for generated files.
 - Test transformation immutability and user-facing errors where relevant. Use `pytest.raises(..., match=...)` when the message is part of the contract.
-- MPI tests belong under `test/parallel`, use `@pytest.mark.parallel(nprocs=4)`, and should use `parallel_assert` for rank-coordinated assertions.
+- MPI tests belong under `test/parallel` (or `test/parallel_disabled` for `OPENCOSMO_DISABLE_MPI` mode), use `@pytest.mark.parallel(nprocs=4)`, and should use `parallel_assert` for rank-coordinated assertions.
+- Test the feature's behavior and its main risks. Do not exhaustively parametrize inputs, test trivial parsing, or check incidental details (file permissions, exact environment variable lists) unless they are the point of the change.
 
 ## Architecture
 

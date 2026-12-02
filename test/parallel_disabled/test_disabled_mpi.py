@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 MPI = pytest.importorskip("mpi4py.MPI")
+parallel_assert = pytest.importorskip("pytest_mpi").parallel_assert
 
 import opencosmo as oc
 from opencosmo import mpi
@@ -19,11 +20,6 @@ pytestmark = pytest.mark.skipif(
     not mpi.MPI_DISABLED or COMM.Get_size() < 2,
     reason="requires OPENCOSMO_DISABLE_MPI=1 and multiple ranks",
 )
-
-
-def all_ranks(condition: bool) -> bool:
-    # Agree on the result so a failing rank can't strand the others.
-    return COMM.allreduce(bool(condition), op=MPI.LAND)
 
 
 def all_equal(value) -> bool:
@@ -48,9 +44,9 @@ def test_every_rank_opens_full_dataset(test_data):
     ds = oc.open(test_data.snapshot.primary.halo_properties)
     mass_sum = float(np.sum(ds.select("fof_halo_mass").get_data("numpy")))
 
-    assert all_ranks(mpi.get_comm_world() is None)
-    assert all_ranks(len(ds) > 0)
-    assert all_equal((len(ds), mass_sum))
+    parallel_assert(mpi.get_comm_world() is None)
+    parallel_assert(len(ds) > 0)
+    parallel_assert(all_equal((len(ds), mass_sum)))
 
 
 @pytest.mark.parallel(nprocs=4)
@@ -59,8 +55,8 @@ def test_every_rank_opens_full_collection(test_data):
     collection = oc.open(paths.halo_properties, paths.halo_profiles)
     n_halos = len(collection["halo_properties"])
 
-    assert all_ranks(n_halos > 0)
-    assert all_equal(n_halos)
+    parallel_assert(n_halos > 0)
+    parallel_assert(all_equal(n_halos))
 
 
 @pytest.mark.parallel(nprocs=4)
@@ -78,5 +74,5 @@ def test_only_rank_zero_writes_layout_cache(test_data, shared_cache_dir, monkeyp
     COMM.Barrier()
 
     expected = [True] + [False] * (COMM.Get_size() - 1)
-    assert COMM.allgather(bool(writes)) == expected
-    assert all_ranks(path in cache.read_layouts_from_cache(shared_cache_dir, [path]))
+    parallel_assert(COMM.allgather(bool(writes)) == expected)
+    parallel_assert(path in cache.read_layouts_from_cache(shared_cache_dir, [path]))
