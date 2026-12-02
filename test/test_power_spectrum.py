@@ -483,3 +483,22 @@ def test_wrong_shape(hydro_copy):
 def test_open_with_other_simulation(test_data):
     with pytest.raises(TypeError, match="Simulation collection only accepts"):
         oc.open(test_data.power_spectrum.hydro, test_data.power_spectrum.gravity_only)
+
+
+def test_write_round_trip(hydro, tmp_path):
+    path = tmp_path / "written.hdf5"
+    selected = hydro.select("total", "cdm").with_steps(list(hydro.steps[:2]))
+    oc.write(path, selected)
+
+    written = oc.open(path)
+    np.testing.assert_array_equal(written.steps, selected.steps)
+    np.testing.assert_allclose(written.redshifts, selected.redshifts)
+    # open() orders components by name, whatever order they were selected in
+    assert written.components == tuple(sorted(selected.components))
+    assert written.k.unit == selected.k.unit
+    np.testing.assert_array_equal(written.k, selected.k)
+    expected = selected.get_data()
+    actual = written.get_data()
+    assert set(actual.colnames) == set(expected.colnames)
+    for name in expected.colnames:
+        np.testing.assert_array_equal(actual[name], expected[name])
