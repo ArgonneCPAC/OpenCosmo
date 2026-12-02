@@ -344,7 +344,7 @@ class Lightcone:
 
         The map opened alongside this lightcone is sampled around each object's
         ``ra`` and ``dec`` coordinates. Each result contains the catalog row and
-        a FITS HDU list holding the corresponding square cutout.
+        a FITS HDU list, with one image HDU per map column.
 
         Parameters
         ----------
