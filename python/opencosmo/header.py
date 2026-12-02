@@ -31,6 +31,7 @@ from opencosmo.instrument.instrument import dump_log
 from opencosmo.io.schema import FileEntry, add_metadata, empty_schema
 from opencosmo.io.writer import ColumnCombineStrategy, ColumnWriter
 from opencosmo.spatial.builders import from_model
+from opencosmo.spatial.models import HealpixRegionModel
 from opencosmo.spatial.region import combine
 from opencosmo.units import UnitConvention
 
@@ -259,8 +260,15 @@ class OpenCosmoHeader:
         """
         return self.__log
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, exclude_region_pixels: bool = False) -> dict[str, Any]:
         """Return a JSON-safe representation of this header.
+
+        Parameters
+        ----------
+        exclude_region_pixels : bool, default False
+            Omit the pixels of a HEALPix region from the ``"file"`` block. The
+            result is then only valid for :meth:`from_dict` once the caller has
+            restored ``region_pixels`` in that block.
 
         Notes
         -----
@@ -268,6 +276,12 @@ class OpenCosmoHeader:
         caches). Values are JSON-safe primitives and nested dict/list
         structures.
         """
+        exclude = (
+            {"region": {"pixels"}}
+            if exclude_region_pixels
+            and isinstance(self.__file_pars.region, HealpixRegionModel)
+            else None
+        )
 
         def _model_block(models: dict[str, BaseModel]) -> dict[str, Any]:
             out: dict[str, Any] = {}
@@ -282,13 +296,17 @@ class OpenCosmoHeader:
                 )
             return out
 
+        file_block = json.loads(
+            json.dumps(
+                self.__file_pars.model_dump(
+                    by_alias=True, exclude_none=True, exclude=exclude
+                ),
+                default=_json_default_serializer,
+            )
+        )
+
         return {
-            "file": json.loads(
-                json.dumps(
-                    self.__file_pars.model_dump(by_alias=True, exclude_none=True),
-                    default=_json_default_serializer,
-                )
-            ),
+            "file": file_block,
             "unit_convention": self.unit_convention.value,
             "required_origin_parameters": _model_block(
                 self.__required_origin_parameters
