@@ -188,6 +188,18 @@ def test_column_comparison(input_path):
     assert np.all(data["fof_halo_center_x"] < data["fof_halo_center_y"])
 
 
+def test_derived_column_comparison(input_path):
+    ds = oc.open(input_path)
+    x = oc.col("fof_halo_center_x")
+    y = oc.col("fof_halo_center_y")
+
+    filtered = ds.filter(x < 0.5 * y)
+    data = filtered.select("fof_halo_center_x", "fof_halo_center_y").get_data()
+    assert len(filtered) > 0
+    assert np.all(data["fof_halo_center_x"] < 0.5 * data["fof_halo_center_y"])
+    assert len(filtered) == len(ds.filter(0.5 * y > x))
+
+
 def test_filter_bad_units(input_path):
     ds = oc.open(input_path)
 
