@@ -15,6 +15,7 @@ from opencosmo.dtypes import read_map_header
 from opencosmo.dtypes.file import DatasetType
 from opencosmo.header import read_header_undecorated
 from opencosmo.io.cache import cache_layouts, get_cached_layouts
+from opencosmo.spatial.models import HealpixRegionModel
 from opencosmo.units.spec import (
     COMOVING_FLAG_ATTR,
     UnitSpec,
@@ -25,11 +26,14 @@ from opencosmo.uuid import coerce_to_uuid, get_dataset_uuid
 
 logger = logging.getLogger(__name__)
 
+REGION_PIXELS_EXCLUDED_KEY = "region_pixels_excluded"
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
     from uuid import UUID
 
+    import numpy.typing as npt
     from mpi4py import MPI
 
     from opencosmo.header import OpenCosmoHeader
@@ -856,11 +860,17 @@ def encode_file_layout_blob(
     return blob
 
 
-def decode_file_layout_blob(blob: dict[str, Any]) -> FileLayout | None:
+def decode_file_layout_blob(
+    blob: dict[str, Any], source_path: Path | None = None
+) -> FileLayout | None:
     """Decode a SQLite blob dict back into :class:`FileLayout`.
 
     If ``sha256`` is present, it is validated against the canonical JSON encoding
     of the decoded blob fields (excluding ``sha256`` itself).
+
+    HEALPix region pixels are not stored in the blob. When a group is marked as
+    having excluded pixels they are read back from ``source_path`` (falling back
+    to the path recorded in the blob), and any failure to do so is a cache miss.
     """
 
     expected = blob.get("sha256")
@@ -879,22 +889,58 @@ def decode_file_layout_blob(blob: dict[str, Any]) -> FileLayout | None:
     try:
         path = Path(blob["path"])
         error = blob.get("error")
-        groups = tuple(group_from_dict(g) for g in blob.get("groups", []))
+        group_blobs = blob.get("groups", [])
+        pixels_by_header: dict[str, npt.NDArray[np.generic]] = {}
+        if any(g.get(REGION_PIXELS_EXCLUDED_KEY) for g in group_blobs):
+            pixels_by_header = __read_excluded_region_pixels(
+                source_path if source_path is not None else path, group_blobs
+            )
+        groups = tuple(group_from_dict(g, pixels_by_header) for g in group_blobs)
         maps = tuple(map_from_dict(m) for m in blob.get("maps", []))
 
         return FileLayout(path=path, groups=groups, error=error, maps=maps)
-    except KeyError:
+    except (KeyError, OSError, ValueError, TypeError):
         # A cached blob written before these fields were introduced is missing
-        # keys that group_from_dict now requires. Treat it as a cache miss
-        # rather than raising.
+        # keys that group_from_dict now requires, and region pixels may be
+        # unreadable from the source file. Treat both as a cache miss rather
+        # than raising.
         return None
 
 
+def __read_region_pixels(file: h5py.File, header_path: str) -> npt.NDArray[np.generic]:
+    """Read ``region_pixels`` from a header's file block.
+
+    Mirrors ``read_header_attributes``: attributes are read first and a dataset
+    of the same name takes precedence. Raises KeyError if neither exists.
+    """
+    group = file[header_path]["file"]
+    pixels = group.attrs.get("region_pixels")
+    dataset = group.get("region_pixels")
+    if isinstance(dataset, h5py.Dataset):
+        pixels = dataset[:]
+    if pixels is None:
+        raise KeyError(f"{header_path}/file has no region_pixels")
+    return np.asarray(pixels)
+
+
+def __read_excluded_region_pixels(
+    source_path: Path, group_blobs: list[dict[str, Any]]
+) -> dict[str, npt.NDArray[np.generic]]:
+    """Read the pixels once for each distinct header that excluded them."""
+    header_paths = sorted(
+        {g["header_path"] for g in group_blobs if g.get(REGION_PIXELS_EXCLUDED_KEY)}
+    )
+    with h5py.File(source_path, "r") as f:
+        return {hp: __read_region_pixels(f, hp) for hp in header_paths}
+
+
 def group_to_dict(group: GroupLayout) -> dict[str, Any]:
+    exclude_pixels = isinstance(group.header.file.region, HealpixRegionModel)
     return {
         "path": group.path,
         "header_path": group.header_path,
-        "header": group.header.to_dict(),
+        "header": group.header.to_dict(exclude_region_pixels=exclude_pixels),
+        REGION_PIXELS_EXCLUDED_KEY: exclude_pixels,
         "column_names": list(group.column_names),
         "column_dtypes": list(group.column_dtypes),
         "column_units": [unit_spec_to_dict(spec) for spec in group.column_units],
@@ -908,15 +954,26 @@ def group_to_dict(group: GroupLayout) -> dict[str, Any]:
     }
 
 
-def group_from_dict(data: dict[str, Any]) -> GroupLayout:
+def group_from_dict(
+    data: dict[str, Any],
+    region_pixels: dict[str, npt.NDArray[np.generic]] | None = None,
+) -> GroupLayout:
+    """Rebuild a group, restoring any excluded region pixels by header path."""
     from uuid import UUID
 
     from opencosmo.header import OpenCosmoHeader
 
+    header_data = data["header"]
+    if data.get(REGION_PIXELS_EXCLUDED_KEY):
+        pixels = (region_pixels or {})[data["header_path"]]
+        header_data = {**header_data, "file": {**header_data["file"]}}
+        # Python ints validate much faster than numpy scalars.
+        header_data["file"]["region_pixels"] = pixels.tolist()
+
     return GroupLayout(
         path=data["path"],
         header_path=data["header_path"],
-        header=OpenCosmoHeader.from_dict(data["header"]),
+        header=OpenCosmoHeader.from_dict(header_data),
         column_names=tuple(data["column_names"]),
         column_dtypes=tuple(data["column_dtypes"]),
         column_units=tuple(unit_spec_from_dict(spec) for spec in data["column_units"]),

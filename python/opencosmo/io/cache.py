@@ -24,7 +24,7 @@ from opencosmo.uuid import get_string_uuid
 
 logger = logging.getLogger(__name__)
 
-LAYOUT_VERSION = 3
+LAYOUT_VERSION = 2
 CACHE_DISABLED = os.environ.get("OPENCOSMO_DISABLE_CACHE", "") not in ("", "0")
 SHARED_CACHE_DIRNAME = ".opencosmo"
 
@@ -462,7 +462,7 @@ def read_layouts_from_cache(
             if current_mtime != float(str(entry["mtime"])):
                 continue
 
-            layout = read_blob(cache_dir, key)
+            layout = read_blob(cache_dir, key, path)
             if layout is None:
                 continue
             # Output layout may be relative
@@ -474,7 +474,9 @@ def read_layouts_from_cache(
     return output
 
 
-def read_blob(cache_dir: Path, key: str) -> FileLayout | None:
+def read_blob(
+    cache_dir: Path, key: str, source_path: Path | None = None
+) -> FileLayout | None:
     blob_uuid = get_string_uuid(key)
     blob_path = cache_dir / f"{blob_uuid}.json"
     if not blob_path.exists():
@@ -485,7 +487,7 @@ def read_blob(cache_dir: Path, key: str) -> FileLayout | None:
 
         blob_bytes = blob_path.read_bytes()
         blob = json.loads(blob_bytes)
-        return discover.decode_file_layout_blob(blob)
+        return discover.decode_file_layout_blob(blob, source_path)
     except Exception:
         logger.debug("blob read failed", exc_info=True)
         return None
