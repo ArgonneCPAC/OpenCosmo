@@ -93,3 +93,9 @@ jobs:
       - name: Run tests with pytest
         run: |
           mpiexec -n 4 uv run pytest test/parallel
+
+      - name: Run MPI-disabled tests with pytest
+        env:
+          OPENCOSMO_DISABLE_MPI: "1"
+        run: |
+          mpiexec -n 4 uv run pytest test/parallel_disabled

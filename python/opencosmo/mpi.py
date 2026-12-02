@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 import traceback
 from contextlib import contextmanager
@@ -48,12 +49,62 @@ def abort_on_error(comm: _MPI.Comm | None) -> Generator[None]:
         raise
 
 
-@cache
+MPI_DISABLED_ENV = "OPENCOSMO_DISABLE_MPI"
+
+# Read once at import. Several modules choose their MPI code paths at import
+# time (see opencosmo.io.io), so changing this mid-process would leave ranks
+# disagreeing about whether to enter collectives.
+MPI_DISABLED = os.environ.get(MPI_DISABLED_ENV, "") not in ("", "0")
+
+# Rank variables set by common launchers, checked in order. Used only when MPI
+# is disabled, so we can tell ranks apart without touching MPI.
+_LAUNCHER_RANK_ENV = (
+    "PMI_RANK",  # MPICH, Intel MPI, Cray
+    "PMIX_RANK",  # PMIx (Open MPI 5, recent Slurm)
+    "OMPI_COMM_WORLD_RANK",  # Open MPI
+    "MV2_COMM_WORLD_RANK",  # MVAPICH2
+    "SLURM_PROCID",  # srun
+)
+
+
 def get_comm_world() -> _MPI.Comm | None:
+    """
+    Return the communicator opencosmo should use, or None to run serially.
+
+    None is returned when mpi4py is unavailable, when the job has a single
+    rank, or when MPI mode is disabled with ``OPENCOSMO_DISABLE_MPI=1``. In the
+    last case every rank behaves as though it is the only rank: it opens the
+    full dataset and never enters a collective.
+    """
+    if MPI_DISABLED:
+        return None
+    return __get_comm_world()
+
+
+@cache
+def __get_comm_world() -> _MPI.Comm | None:
     MPI = get_mpi()
     if MPI is None or MPI.COMM_WORLD.Get_size() == 1:
         return None
     return MPI.COMM_WORLD.Dup()
+
+
+def get_launcher_rank() -> int | None:
+    """
+    This process's rank as reported by the job launcher, without using MPI.
+
+    Returns None if no known launcher variable is set (or it is malformed),
+    which normally means the process was not started by an MPI launcher.
+    """
+    for name in _LAUNCHER_RANK_ENV:
+        value = os.environ.get(name)
+        if value is None:
+            continue
+        try:
+            return int(value)
+        except ValueError:
+            continue
+    return None
 
 
 def get_mpi() -> ModuleType | None:
