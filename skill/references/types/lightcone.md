@@ -66,7 +66,9 @@ lc = lc.select(
   radius)`, `box_search(p1, p2)`, `pixel_search(pixels, nside=64)`.
 - `cutouts(angular_size, npix=64)` — yield `(metadata, fits.HDUList)` cutouts around
   each object; requires a HEALPix map opened alongside the lightcone (raises
-  `ValueError` otherwise).
+  `ValueError` otherwise). Each cutout has one image HDU per map column. `select`
+  and `drop` accept map column names (listed by `map_columns`) to choose them;
+  a `select` that names no map columns keeps them all.
 - Standard ops mirror `Dataset` but return `Lightcone`:
   `filter`, `select`/`drop`, `take`/`take_range`/`take_rows`, `sort_by`,
   `with_units`, `evaluate`, `rows`, `get_data`.
