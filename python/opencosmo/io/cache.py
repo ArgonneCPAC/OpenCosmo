@@ -201,19 +201,10 @@ def sort_files_by_cache_dir(file_paths: Iterable[Path]) -> dict[Path, list[Path]
 
 
 def should_write_cache() -> bool:
-    """
-    Whether this process may write to the layout cache.
-
-    Under normal MPI, ``discover_all`` gives each file to exactly one rank, so
-    ranks never write the same entries. With MPI disabled every rank discovers
-    every file, and N uncoordinated writers would race on the same blobs and
-    hammer one SQLite database (whose locking is unreliable on the network
-    filesystems HPC home directories live on). Only the launcher's rank 0
-    writes; the other ranks still read whatever is already cached.
-    """
     if CACHE_DISABLED:
         return False
     if mpi.MPI_DISABLED:
+        # Every rank discovers every file, so only one should write.
         return mpi.get_launcher_rank() in (None, 0)
     return True
 
@@ -262,18 +253,11 @@ def write_layouts(
 
         blob = discover.encode_file_layout_blob(layout)
         final_blob_path = cache_dir / f"{uuid}.json"
-        # A pid suffix alone is not unique when processes on different nodes
-        # share a filesystem, so use a random one. Not mkstemp: it creates
-        # 0600 files, which would make a shared cache unreadable to others.
+        # Random suffix: pids are not unique across nodes on a shared filesystem.
         tmp_blob_path = cache_dir / f"{uuid}.json.tmp.{uuidlib.uuid4().hex}"
-        try:
-            with open(tmp_blob_path, "x", encoding="utf-8") as f:
-                json.dump(blob, f)
-            os.replace(tmp_blob_path, final_blob_path)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                tmp_blob_path.unlink()
-            raise
+        with open(tmp_blob_path, "w", encoding="utf-8") as f:
+            json.dump(blob, f)
+        os.replace(tmp_blob_path, final_blob_path)
         db_entries.append(build_db_entry(layout.path, key))
 
     if not db_entries:
