@@ -45,6 +45,16 @@ python -m ipykernel install --user --name=opencosmo
 
 Be sure you have run the "activate" command shown above before running the `ipykernel` command.
 
+### Agent Skill
+
+OpenCosmo ships a skill that teaches coding agents how to use the library. To install it for Claude Code, Codex, OpenCode, or pi:
+
+```bash
+opencosmo install-skill <agent>   # claude, codex, opencode, or pi
+```
+
+The skill is installed globally by default; pass `--local` to install it for the current project only. The skill version matches your installed version of `opencosmo` (1.5.0 or later), so re-run the command after upgrading. See the [installation guide](https://opencosmo.readthedocs.io/en/latest/installation.html) for details.
+
 ## Getting Started
 
 To get started, download the "haloproperites.hdf5" from the [OpenCosmo Google Drive](https://drive.google.com/drive/folders/1CYmZ4sE-RdhRdLhGuYR3rFfgyA3M1mU-?usp=sharing). This file contains properties of dark-matter halos from a small hydrodynamical simulation run with HACC. You can easily open the data with the `open` command:

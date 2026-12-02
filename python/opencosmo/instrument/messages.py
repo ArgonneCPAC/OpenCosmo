@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, TypeAdapter
 
 from opencosmo.serde import DatasetMessage, DatasetWithNewColumnsMessage
 
@@ -39,8 +39,25 @@ class DatasetWithDataColumnsMessage(BaseModel):
     data_columns: tuple[str, ...]
 
 
+class DatasetTakeRowsRecord(BaseModel):
+    """A record of a :meth:`opencosmo.Dataset.take_rows` call.
+
+    A row selection can be as long as the dataset, so only the number of
+    selected rows is recorded.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kind: Literal["take_rows_record"] = "take_rows_record"
+    method: ClassVar[str] = "take_rows"
+    n_rows: NonNegativeInt
+
+
 type LogEntry = Annotated[
-    DatasetMessage | DatasetEvaluateMessage | DatasetWithDataColumnsMessage,
+    DatasetMessage
+    | DatasetEvaluateMessage
+    | DatasetWithDataColumnsMessage
+    | DatasetTakeRowsRecord,
     Field(discriminator="kind"),
 ]
 """Any entry that can appear in a dataset's operation log."""

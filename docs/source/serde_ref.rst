@@ -32,10 +32,15 @@ the messages that object's type supports and applies it:
 
 The two steps are also available separately: :func:`opencosmo.serde.parse_message`
 returns a validated message, and :func:`opencosmo.serde.apply_message` applies one.
-When a payload fails validation, the object type has no messages, or a message
-belongs to another type, these functions return a :class:`opencosmo.serde.MessageError`
-instead of raising. Errors raised by the operation itself, such as selecting a column
-that does not exist, propagate as they would from a direct call.
+These functions return a :class:`opencosmo.serde.MessageError` instead of raising.
+Its ``kind`` says what went wrong:
+
+* ``unsupported_target``: the object type has no messages.
+* ``invalid_message``: the payload failed validation.
+* ``unsupported_message``: the parsed message belongs to another object type.
+* ``operation_failed``: the operation itself raised, for example because a selected
+  column does not exist. ``error_type`` holds the exception class name and
+  ``detail`` its message.
 
 Column expressions and filter masks travel as expression and mask models. These
 contain only a closed set of supported operations and never accept executable code.
@@ -50,6 +55,40 @@ Variadic keyword objects cannot contain explicit parameter names from the live
 method signature. For example, ``mode`` is reserved in selection keywords, and
 ``descriptions``, ``allow_overwrite`` and ``mode`` are reserved in new-column
 keywords. Such collisions are rejected during parsing, before the method is called.
+
+Result messages
+---------------
+
+After applying a message, an execution environment can describe the resulting
+object with :func:`opencosmo.serde.summarize`. It returns a ``ResultMessage``: a
+``DatasetSummary``, ``LightconeSummary``, or ``StructureCollectionSummary``,
+discriminated by ``kind``. Every summary carries the object's length. Dataset and
+lightcone summaries list each column's name, description, and unit as a
+``ColumnSummary``, and structure collection summaries carry the collection's
+``dtype``. Lightcone and structure collection summaries recurse into their child
+datasets. No column data is included.
+
+.. code-block:: python
+
+    from opencosmo.serde import MessageError, execute_message, summarize
+
+    result = execute_message(dataset, payload)
+    if isinstance(result, MessageError):
+        response = result.model_dump_json()
+    else:
+        response = summarize(result).model_dump_json()
+
+:func:`~opencosmo.serde.summarize` raises ``TypeError`` for unsupported objects.
+
+Unsupported targets
+-------------------
+
+Only :class:`opencosmo.Dataset`, :class:`opencosmo.Lightcone`, and
+:class:`opencosmo.StructureCollection` have messages and result summaries.
+:class:`opencosmo.SimulationCollection`, :class:`opencosmo.HealpixMap`,
+:class:`opencosmo.ParticleCollection`, and :class:`opencosmo.PowerSpectrum` have
+none. Parsing or applying a message for them returns an ``unsupported_target``
+error, and ``summarize`` rejects them.
 
 Lightcone messages
 ------------------

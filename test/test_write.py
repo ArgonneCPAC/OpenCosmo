@@ -224,6 +224,22 @@ def test_log_is_a_header_child(halo_properties_path, tmp_path):
     assert "log" not in type(oc.open(path).header.file).model_fields
 
 
+def test_log_records_take_rows_without_rows(halo_properties_path, tmp_path):
+    import h5py
+
+    path = tmp_path / "rows.hdf5"
+    ds = oc.open(halo_properties_path)
+    rows = np.arange(0, len(ds), 2, dtype=np.int64)
+    write(path, ds.take_rows(rows))
+
+    log = oc.open(path).header.log
+    assert log is not None
+    assert [entry.kind for entry in log] == ["take_rows_record"]
+    assert log[0].n_rows == len(rows)
+    with h5py.File(path) as file:
+        assert file["header/log/entries"][0].nbytes < 100
+
+
 def test_log_round_trips_unreplayable_entries(halo_properties_path, tmp_path):
     first = tmp_path / "first.hdf5"
     second = tmp_path / "second.hdf5"
