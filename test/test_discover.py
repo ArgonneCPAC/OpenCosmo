@@ -85,7 +85,9 @@ def _read_file_expected_layout(path: Path) -> dict:
                 column_units = tuple(
                     UnitSpec(
                         _normalize_attr_for_test(data_grp[col].attrs.get("unit")),
-                        bool(data_grp[col].attrs.get("is_comoving", True)),
+                        None
+                        if (flag := data_grp[col].attrs.get("is_comoving")) is None
+                        else bool(flag),
                     )
                     for col in columns_in_data
                 )

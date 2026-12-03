@@ -44,6 +44,39 @@ KNOWN_UNITS = {
     "Msun * (km/s)^2": (u.Msun) * (u.km / u.s) ** 2,
 }
 
+# Known unit strings are comoving when labeled "comoving", except for these.
+__KNOWN_UNIT_COMOVING_EXCEPTIONS = {"Msun/h * km/s": True}
+
+
+def known_unit_is_comoving(unit_string: str | None) -> bool | None:
+    """
+    Whether a unit string from ``KNOWN_UNITS`` is comoving, or None if the string
+    is not a known unit.
+    """
+    if unit_string is None or unit_string not in KNOWN_UNITS:
+        return None
+    return __KNOWN_UNIT_COMOVING_EXCEPTIONS.get(unit_string, "comoving" in unit_string)
+
+
+def infer_is_comoving(unit: AnyUnit) -> bool:
+    """
+    Infer whether a unit with no explicit comoving label is comoving. Units whose
+    largest length is kpc or smaller describe small-scale physical quantities and
+    are treated as non-comoving. Velocity factors (km^n s^-n) are ignored, since
+    km/s is used for velocities at every scale.
+    """
+    base = unit.physical_unit if isinstance(unit, u.FunctionUnitBase) else unit
+    if not isinstance(base, u.UnitBase):
+        return True
+    powers = dict(zip(base.bases, base.powers))
+    km_power = powers.get(u.km, 0)
+    s_power = powers.get(u.s, 0)
+    if km_power * s_power < 0:
+        sign = 1 if km_power > 0 else -1
+        powers[u.km] = km_power - sign * min(abs(km_power), abs(s_power))
+    lengths = [b for b, p in powers.items() if p != 0 and b.physical_type == "length"]
+    return not lengths or max(b.to(u.kpc) for b in lengths) > 1
+
 
 _PHYSICALITY_ORDER = (
     UnitConvention.SCALEFREE,
@@ -91,22 +124,22 @@ class UnitApplicator:
         base_unit: UnitValue,
         base_convention: UnitConvention,
         cosmology: FlrwCosmology,
-        is_comoving: bool = True,
+        is_comoving: bool | None = True,
     ):
         if base_unit is None:
             # Certain "units" are not actually units (e.g. m_p)
             return UnitApplicator({}, base_convention, {}, {})
-
         if isinstance(base_unit, u.Quantity):
-            trans, inv_trans, units = get_unit_transitions(
-                base_unit.unit, base_convention, cosmology, is_comoving
-            )
             prefactor = base_unit.value
+            base_unit = base_unit.unit
         else:
-            trans, inv_trans, units = get_unit_transitions(
-                base_unit, base_convention, cosmology, is_comoving
-            )
             prefactor = None
+        if is_comoving is None:
+            is_comoving = infer_is_comoving(base_unit)
+
+        trans, inv_trans, units = get_unit_transitions(
+            base_unit, base_convention, cosmology, is_comoving
+        )
 
         return UnitApplicator(
             units,
@@ -245,7 +278,7 @@ def get_unit_applicators_dict(
     units: Mapping[str, UnitValue],
     base_convention: UnitConvention | str,
     cosmology: FlrwCosmology,
-    is_comoving: Mapping[str, bool] | None = None,
+    is_comoving: Mapping[str, bool | None] | None = None,
 ):
     # FileParameters sets use_enum_values=True, so header.file.unit_convention is
     # a plain str at runtime despite its annotation. UnitConvention is a bare Enum
@@ -258,7 +291,7 @@ def get_unit_applicators_dict(
             base_unit,
             base_convention,
             cosmology,
-            True if is_comoving is None else is_comoving.get(name, True),
+            None if is_comoving is None else is_comoving.get(name),
         )
     return applicators
 

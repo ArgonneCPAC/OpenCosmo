@@ -72,7 +72,7 @@ def test_flag_is_discovered(flagged_path):
     group = discover_file(flagged_path).groups[0]
     specs = dict(zip(group.column_names, group.column_units))
     assert specs["fof_halo_com_vx"] == UnitSpec("comoving km/s", is_comoving=False)
-    assert specs["fof_halo_com_vy"] == UnitSpec("comoving km/s", is_comoving=True)
+    assert specs["fof_halo_com_vy"] == UnitSpec("comoving km/s", is_comoving=None)
 
 
 def test_unit_spec_round_trip():
@@ -198,8 +198,8 @@ def test_write_preserves_flags(flagged_path, tmp_path):
     flags = __written_flags(out)
     assert flags["fof_halo_com_vx"] == False
     assert flags["vx2"] == False
-    assert flags["fof_halo_com_vy"] is None
-    assert flags["vy2"] is None
+    assert flags["fof_halo_com_vy"] == True
+    assert flags["vy2"] == True
 
     reopened = oc.open(out)
     comoving = reopened.get_data()
@@ -217,8 +217,8 @@ def test_write_in_memory_quantity_is_not_comoving(step_path, tmp_path):
     oc.write(out, ds)
     flags = __written_flags(out)
     assert flags["extra"] == False
-    assert flags["fof_halo_com_vx"] is None
-    assert flags["vx2"] is None
+    assert flags["fof_halo_com_vx"] == True
+    assert flags["vx2"] == True
 
     reopened = oc.open(out)
     comoving = reopened.get_data()

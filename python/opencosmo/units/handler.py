@@ -10,6 +10,7 @@ from opencosmo.units import UnitConvention
 from opencosmo.units.get import (
     UnitApplicator,
     get_unit_applicators_dict,
+    known_unit_is_comoving,
     parse_unit_string,
 )
 
@@ -29,7 +30,7 @@ def make_unit_handler_from_units(
     columns: Mapping[str, UnitValue],
     header: OpenCosmoHeader,
     target_convention: UnitConvention | None = None,
-    is_comoving: Mapping[str, bool] | None = None,
+    is_comoving: Mapping[str, bool | None] | None = None,
 ):
     applicators = get_unit_applicators_dict(
         columns, header.file.unit_convention, header.cosmology, is_comoving
@@ -59,7 +60,12 @@ def make_unit_handler_from_unit_specs(
     from live h5py datasets.
     """
     units = {name: parse_unit_string(spec.unit) for name, spec in unit_specs.items()}
-    is_comoving = {name: spec.is_comoving for name, spec in unit_specs.items()}
+    is_comoving = {
+        name: spec.is_comoving
+        if spec.is_comoving is not None
+        else known_unit_is_comoving(spec.unit)
+        for name, spec in unit_specs.items()
+    }
     return make_unit_handler_from_units(units, header, target_convention, is_comoving)
 
 

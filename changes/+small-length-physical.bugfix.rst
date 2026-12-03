@@ -1,0 +1,1 @@
+Columns whose units only involve lengths of a kiloparsec or smaller, such as gas densities in ``cm^-3``, are no longer rescaled by the scale factor when converting to physical units unless they are explicitly labeled as comoving. The black hole energy column ``ebh`` (``Msun * (km/s)^2``) is now likewise treated as physical. Velocities in km/s remain comoving.

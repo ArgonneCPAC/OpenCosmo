@@ -80,15 +80,10 @@ def build_derived_writers(
 
 
 def __write_comoving_flags(data_schema: Schema, comoving_flags: dict[str, bool]):
-    """
-    Mark non-comoving columns. Comoving is the default, so the attribute is only
-    written for comoving columns when a stale copied attribute must be overridden.
-    """
+    # Always written: without it, readers infer the flag from the unit string.
     for name in sorted(set(comoving_flags).intersection(data_schema.columns)):
         writer = data_schema.columns[name]
-        is_comoving = comoving_flags[name]
-        if not is_comoving or COMOVING_FLAG_ATTR in writer.attrs:
-            writer.update_attrs({COMOVING_FLAG_ATTR: is_comoving})
+        writer.update_attrs({COMOVING_FLAG_ATTR: comoving_flags[name]})
 
 
 def make_dataset_schema(
