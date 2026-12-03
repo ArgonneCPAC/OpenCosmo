@@ -152,11 +152,27 @@ def add_columns(
     new_producers = producers | new_derived_columns
 
     new_units = get_derived_units(new_producers, new_unit_handler.current_units)
-    if new_units:
+    pinned_names = {
+        name
+        for name, uuid in name_to_uuid.items()
+        if isinstance(producer := new_producers.get(uuid), EvaluatedColumn)
+        and producer.convention is not None
+    }
+    inferred_units = {
+        name: unit for name, unit in new_units.items() if name not in pinned_names
+    }
+    if inferred_units:
         new_comoving = get_derived_comoving(
-            new_producers, new_unit_handler.comoving_flags, new_units
+            new_producers, new_unit_handler.comoving_flags, inferred_units
         )
-        new_unit_handler = new_unit_handler.with_new_columns(new_units, new_comoving)
+        new_unit_handler = new_unit_handler.with_new_columns(
+            inferred_units, new_comoving
+        )
+    for producer in new_derived_columns.values():
+        if isinstance(producer, EvaluatedColumn) and producer.convention is not None:
+            new_unit_handler = new_unit_handler.with_pinned_columns(
+                producer.get_units({}), producer.convention, producer.is_comoving
+            )
 
     if new_in_memory_columns:
         new_unit_handler = validate_in_memory_columns(

@@ -118,6 +118,44 @@ In some cases you may want to operate on may rows at once, but it would not be f
 
 Setting :code:`batch_size` causes :code:`vectorize` to be ignored. Data will be passed into your function in batches which are *at most* this size. In certain cases they may also be smaller, but they will never be larger.
 
+Evaluated Columns and Unit Conventions
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A column inserted with :py:meth:`evaluate <opencosmo.Dataset.evaluate>` is always
+evaluated in the unit convention the dataset was in when ``evaluate`` was called. Your
+function always receives its inputs in that convention, even if you later change the
+dataset's convention with :py:meth:`with_units <opencosmo.Dataset.with_units>` or write
+the dataset to disk.
+
+What happens in other conventions depends on what your function returns:
+
+- **Unitless outputs** (plain NumPy arrays, or values that drop their units with
+  ``.value``) are stored as they are and never change between conventions. For example,
+  ``np.log10(fof_halo_mass.value)`` evaluated in the "comoving" convention is the log of
+  the mass in Msun, and keeps those values if you switch to "scalefree", where the mass
+  column itself is in Msun/h.
+- **Astropy quantity outputs** can convert towards the "physical" convention, but never
+  towards a less physical convention than the one they were evaluated in. Their units and
+  values are left unchanged in those conventions.
+
+  - Evaluated in "physical": the output is treated as a proper (non-comoving) quantity.
+    Its units and values are the same in every convention.
+  - Evaluated in "comoving": the output is treated as comoving if any of the length
+    inputs are comoving. It is scaled by the scale factor in "physical", and keeps its
+    comoving units and values in "scalefree".
+  - Evaluated in "scalefree": the same as "comoving", except that factors of little h in
+    the output's units are also removed when converting to "comoving" or "physical".
+
+If the inputs to a comoving or scalefree column mix comoving and proper lengths,
+OpenCosmo emits a warning and treats the output as comoving.
+
+Explicit unit conversions in effect when ``evaluate`` is called (for example
+``with_units(sod_halo_R500c=u.kpc)``) are kept with the column in the same way: the
+function always receives ``sod_halo_R500c`` in kpc, even if you later convert the column
+to another unit or write the dataset. Conversions applied after ``evaluate`` do not change
+the inputs the function receives. Quantity outputs still follow any conversions you apply
+to the output column itself.
+
 Building a Dataset from Evaluated Results
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

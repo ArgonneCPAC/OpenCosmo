@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 import astropy.units as u
 
-from opencosmo.column.column import RawColumn
+from opencosmo.column.column import EvaluatedColumn, RawColumn
 from opencosmo.io.schema import (
     FileEntry,
     add_metadata,
@@ -49,9 +49,17 @@ def build_derived_writers(
 ) -> None:
     """Add ColumnWriter entries to data_schema for each non-raw, non-cached producer."""
     for producer in producers:
+        # Cached values of a pinned column may be in a convention other than the
+        # one being written, so they are always rewritten from derived_data.
+        is_pinned = (
+            isinstance(producer, EvaluatedColumn) and producer.convention is not None
+        )
         if (
             isinstance(producer, RawColumn)
-            or producer.produces.issubset(cached_data_schema.columns.keys())
+            or (
+                not is_pinned
+                and producer.produces.issubset(cached_data_schema.columns.keys())
+            )
             or not producer.produces.issubset(derived_data.keys())
         ):
             continue
@@ -72,15 +80,10 @@ def build_derived_writers(
 
 
 def __write_comoving_flags(data_schema: Schema, comoving_flags: dict[str, bool]):
-    """
-    Mark non-comoving columns. Comoving is the default, so the attribute is only
-    written for comoving columns when a stale copied attribute must be overridden.
-    """
+    # Always written: without it, readers infer the flag from the unit string.
     for name in sorted(set(comoving_flags).intersection(data_schema.columns)):
         writer = data_schema.columns[name]
-        is_comoving = comoving_flags[name]
-        if not is_comoving or COMOVING_FLAG_ATTR in writer.attrs:
-            writer.update_attrs({COMOVING_FLAG_ATTR: is_comoving})
+        writer.update_attrs({COMOVING_FLAG_ATTR: comoving_flags[name]})
 
 
 def make_dataset_schema(

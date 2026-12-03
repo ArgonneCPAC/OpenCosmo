@@ -787,8 +787,8 @@ def discover_all(
 
 def __read_unit_spec(column: h5py.Dataset) -> UnitSpec:
     unit = _normalize_attr(column.attrs.get("unit"))
-    is_comoving = bool(column.attrs.get(COMOVING_FLAG_ATTR, True))
-    return UnitSpec(unit=unit, is_comoving=is_comoving)
+    flag = column.attrs.get(COMOVING_FLAG_ATTR)
+    return UnitSpec(unit=unit, is_comoving=None if flag is None else bool(flag))
 
 
 def group_data_type(group: GroupLayout) -> str:

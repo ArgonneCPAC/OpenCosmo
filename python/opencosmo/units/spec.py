@@ -5,12 +5,14 @@ from typing import TypedDict
 
 COMOVING_FLAG_ATTR = "is_comoving"
 """HDF5 column attribute indicating whether lengths in the unit are comoving.
-Absent means True. Set it to False for proper (non-comoving) quantities."""
+Set it to False for proper (non-comoving) quantities. When absent, the unit
+string decides: see ``opencosmo.units.get.known_unit_is_comoving`` and
+``opencosmo.units.get.infer_is_comoving``."""
 
 
 class UnitSpecDict(TypedDict):
     unit: str | None
-    is_comoving: bool
+    is_comoving: bool | None
 
 
 @dataclass(frozen=True)
@@ -20,8 +22,9 @@ class UnitSpec:
     unit: str | None
     """``unit`` attribute of the column. None when the attribute is absent."""
 
-    is_comoving: bool = True
-    """Whether lengths in the unit are comoving and scale with the scale factor."""
+    is_comoving: bool | None = None
+    """Whether lengths in the unit are comoving and scale with the scale factor.
+    None when the column carries no explicit flag."""
 
 
 def unit_spec_to_dict(spec: UnitSpec) -> UnitSpecDict:
@@ -29,4 +32,8 @@ def unit_spec_to_dict(spec: UnitSpec) -> UnitSpecDict:
 
 
 def unit_spec_from_dict(data: UnitSpecDict) -> UnitSpec:
-    return UnitSpec(unit=data["unit"], is_comoving=bool(data["is_comoving"]))
+    is_comoving = data["is_comoving"]
+    return UnitSpec(
+        unit=data["unit"],
+        is_comoving=None if is_comoving is None else bool(is_comoving),
+    )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -9,6 +10,7 @@ from opencosmo.units import UnitConvention
 from opencosmo.units.get import (
     UnitApplicator,
     get_unit_applicators_dict,
+    known_unit_is_comoving,
     parse_unit_string,
 )
 
@@ -28,7 +30,7 @@ def make_unit_handler_from_units(
     columns: Mapping[str, UnitValue],
     header: OpenCosmoHeader,
     target_convention: UnitConvention | None = None,
-    is_comoving: Mapping[str, bool] | None = None,
+    is_comoving: Mapping[str, bool | None] | None = None,
 ):
     applicators = get_unit_applicators_dict(
         columns, header.file.unit_convention, header.cosmology, is_comoving
@@ -58,8 +60,22 @@ def make_unit_handler_from_unit_specs(
     from live h5py datasets.
     """
     units = {name: parse_unit_string(spec.unit) for name, spec in unit_specs.items()}
-    is_comoving = {name: spec.is_comoving for name, spec in unit_specs.items()}
+    is_comoving = {
+        name: spec.is_comoving
+        if spec.is_comoving is not None
+        else known_unit_is_comoving(spec.unit)
+        for name, spec in unit_specs.items()
+    }
     return make_unit_handler_from_units(units, header, target_convention, is_comoving)
+
+
+@dataclass(frozen=True)
+class UnitContext:
+    """The unit convention and explicit conversions a dataset is in."""
+
+    convention: UnitConvention
+    conversions: tuple[tuple[str, u.UnitBase], ...] = ()
+    column_conversions: tuple[tuple[str, u.UnitBase], ...] = ()
 
 
 class UnitHandler:
@@ -92,6 +108,30 @@ class UnitHandler:
     @property
     def base_convention(self):
         return self.__base_convention
+
+    @property
+    def context(self) -> UnitContext:
+        return UnitContext(
+            self.__current_convention,
+            tuple(sorted(self.__conversions.items())),
+            tuple(sorted(self.__column_conversions.items())),
+        )
+
+    def with_context(self, context: UnitContext):
+        # Conversions in a context were verified when it was recorded. Columns that
+        # no longer exist are skipped.
+        return UnitHandler(
+            self.__base_convention,
+            context.convention,
+            self.__cosmology,
+            self.__applicators,
+            dict(context.conversions),
+            {
+                name: unit
+                for name, unit in context.column_conversions
+                if name in self.__applicators
+            },
+        )
 
     @property
     def blanket_conversions(self) -> dict[u.UnitBase, u.UnitBase]:
@@ -158,6 +198,27 @@ class UnitHandler:
                 self.__base_convention,
                 self.__cosmology,
                 is_comoving.get(colname, True),
+            )
+            for colname, unit in units.items()
+        }
+        return UnitHandler(
+            self.__base_convention,
+            self.__current_convention,
+            self.__cosmology,
+            self.__applicators | new_applicators,
+            self.__conversions,
+            self.__column_conversions,
+        )
+
+    def with_pinned_columns(
+        self,
+        units: Mapping[str, UnitValue],
+        convention: UnitConvention,
+        is_comoving: bool,
+    ):
+        new_applicators = {
+            colname: UnitApplicator.pinned(
+                unit, convention, self.__cosmology, is_comoving
             )
             for colname, unit in units.items()
         }

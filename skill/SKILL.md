@@ -67,8 +67,10 @@ that computation. This is not a prohibition on external scientific algorithms.
   is an eager exception.
 - **Units and cosmology are part of the query:** files normally open in the
   comoving convention. Expression columns participate in unit inference and
-  conversion; supplied arrays and arbitrary evaluated outputs do not acquire
-  cosmological conversion rules. Inspect units before numeric thresholds.
+  conversion; supplied arrays do not acquire cosmological conversion rules.
+  Inserted `evaluate` columns are always computed in the convention active when
+  `evaluate` was called, and their Quantity outputs only convert towards
+  "physical". Inspect units before numeric thresholds.
 - **Preserve relationships:** query a `StructureCollection` to keep properties
   and linked rows aligned. Use `SimulationCollection.match` when matching
   metadata exists, rather than joining by row position or filtering each member

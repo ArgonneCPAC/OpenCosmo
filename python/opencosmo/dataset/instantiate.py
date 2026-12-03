@@ -44,6 +44,7 @@ def build_derived_columns(
     column_producers: Mapping[UUID, ConstructedColumn | RawColumn],
     index: DataIndex,
     cache: DataCache,
+    unit_handler: UnitHandler,
 ) -> dict[UUID, dict[str, np.ndarray]]:
     """
     Evaluate all derived producers needed to produce the requested columns,
@@ -65,6 +66,11 @@ def build_derived_columns(
         }
         output: dict[str, np.ndarray]
         if isinstance(producer, EvaluatedColumn):
+            if producer.unit_context is not None:
+                # Inputs are only converted here if they came from the cache.
+                input_data |= unit_handler.apply_unit_conversions(
+                    {uuid: input_data}, {}
+                ).get(uuid, {})
             output = producer.evaluate_for_storage(input_data, index)
         else:
             result = producer.evaluate(input_data, index)
@@ -131,6 +137,7 @@ def instantiate_dataset(
     unit_handler: UnitHandler,
     unit_kwargs: dict[str, Any],
     sort_by: str | None = None,
+    precomputed: dict[UUID, dict[str, np.ndarray]] | None = None,
 ):
     # Extend working_columns with the sort column if it isn't already included.
     working_columns = dict(columns_to_uuid)
@@ -143,7 +150,16 @@ def instantiate_dataset(
     required_pairs = get_all_required_pairs(column_producers, working_columns)
     dependency_graph = get_dependency_graph(column_producers)
 
-    cached_data = cache.get_data(required_pairs)
+    if precomputed:
+        cache.add_data(
+            {
+                uuid: data
+                for uuid, data in precomputed.items()
+                if not column_producers[uuid].no_cache
+            },
+            {},
+        )
+    cached_data = cache.get_data(required_pairs) | (precomputed or {})
 
     converted_cached = unit_handler.apply_unit_conversions(cached_data, unit_kwargs)
     if converted_cached:
@@ -182,6 +198,7 @@ def instantiate_dataset(
         column_producers,
         raw_data_handler.index,
         cache,
+        unit_handler,
     )
 
     uuid_data |= new_derived
