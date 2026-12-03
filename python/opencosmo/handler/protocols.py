@@ -65,6 +65,11 @@ class DataCache(Protocol):
 
     def create_child(self) -> Self: ...
 
+    @property
+    def claimed_uuids(self) -> frozenset[UUID]: ...
+
+    def claim_uuids(self, uuids: Iterable[UUID]) -> None: ...
+
     def redistribute(
         self,
         reorder_map: SimpleIndex | None,
