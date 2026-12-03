@@ -61,17 +61,6 @@ If you change unit conventions after performing a filter, the filter will still 
 
 should output a value of ~1.5 x 10^10 Msun, which is about 1e10/0.67.
 
-Comoving and Physical Columns
------------------------------
-
-Not every column with a length in its unit is comoving. Quantities that describe the internal structure of halos and galaxies, such as gas densities in :math:`\mathrm{cm}^{-3}`, are typically already physical. When converting to the "physical" convention, OpenCosmo only rescales a column by the scale factor if its lengths are comoving. Whether a column is comoving is decided in the following order:
-
-1. If the column has an :code:`is_comoving` attribute in the file, that attribute is used.
-2. If the column's unit is one of the standard OpenCosmo unit strings, it is comoving only if the string says so (e.g. :code:`comoving Mpc/h`). Units such as :code:`cm^-3`, :code:`keV * cm^2` and :code:`Msun * (km/s)^2` are treated as physical.
-3. Otherwise, the column is treated as physical if the largest length in its unit is a kiloparsec or smaller, and as comoving if not. Velocity factors such as km/s are ignored for this check, so velocities are comoving unless labeled otherwise.
-
-Datasets written with :py:func:`opencosmo.write` always record the :code:`is_comoving` attribute, so this decision is preserved when the file is read again.
-
 Converting Columns to an Equivalent Unit
 ----------------------------------------
 
