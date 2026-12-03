@@ -118,8 +118,6 @@ In some cases you may want to operate on may rows at once, but it would not be f
 
 Setting :code:`batch_size` causes :code:`vectorize` to be ignored. Data will be passed into your function in batches which are *at most* this size. In certain cases they may also be smaller, but they will never be larger.
 
-.. _Evaluated Columns and Unit Conventions:
-
 Evaluated Columns and Unit Conventions
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
