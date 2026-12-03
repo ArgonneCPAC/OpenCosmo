@@ -556,9 +556,13 @@ class Lightcone:
         instead of inserting them as a column
 
         This function is the equivalent of :py:meth:`with_new_columns <opencosmo.Lightcone.with_new_columns>`
-        for cases where the new column is not a simple algebraic combination of existing columns. Unlike
-        :code:`with_new_columns`, this method will evaluate the results immediately and the resulting
-        columns will not change under unit transformations.
+        for cases where the new column is not a simple algebraic combination of existing columns. Because
+        the function is not an algebraic expression, OpenCosmo cannot infer how its output transforms
+        between unit conventions. Inserted columns are always evaluated in the unit convention and
+        unit conversions this dataset has when :code:`evaluate` is called, including after a later :code:`with_units` call
+        or when written to disk. Unitless outputs never change between conventions, and Astropy
+        quantity outputs only convert towards the "physical" convention. See
+        :ref:`Evaluated Columns and Unit Conventions` for details.
 
         The function should take in arguments with the same name as the columns in this dataset that
         are needed for the computation, and should return a dictionary of output values.

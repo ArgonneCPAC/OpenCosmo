@@ -45,6 +45,13 @@ KNOWN_UNITS = {
 }
 
 
+_PHYSICALITY_ORDER = (
+    UnitConvention.SCALEFREE,
+    UnitConvention.COMOVING,
+    UnitConvention.PHYSICAL,
+)
+
+
 class UnitApplicator:
     def __init__(
         self,
@@ -110,6 +117,44 @@ class UnitApplicator:
             is_comoving=is_comoving,
         )
 
+    @classmethod
+    def pinned(
+        cls,
+        unit: UnitValue,
+        convention: UnitConvention,
+        cosmology: FlrwCosmology,
+        is_comoving: bool,
+    ):
+        """
+        Unit applicator for a column whose values are produced in ``convention``.
+        Values convert normally towards physical, but are left unchanged in any
+        convention that is less physical than ``convention``.
+        """
+        if unit is None:
+            return UnitApplicator({}, convention, {}, {})
+        if isinstance(unit, u.Quantity):
+            unit = unit.unit
+        if convention not in _PHYSICALITY_ORDER:
+            # Unitless is treated as physical: the unit never changes.
+            convention = UnitConvention.PHYSICAL
+        position = _PHYSICALITY_ORDER.index(convention)
+        if convention == UnitConvention.PHYSICAL:
+            is_comoving = False
+        trans, inv_trans, converted_units = get_unit_transitions(
+            unit, convention, cosmology, is_comoving
+        )
+        more_physical = _PHYSICALITY_ORDER[position + 1 :]
+        units = {c: unit for c in _PHYSICALITY_ORDER[: position + 1]} | {
+            c: converted_units[c] for c in more_physical
+        }
+        return UnitApplicator(
+            units,
+            convention,
+            {c: f for c, f in trans.items() if c in more_physical},
+            {c: f for c, f in inv_trans.items() if c in more_physical},
+            is_comoving=is_comoving,
+        )
+
     @property
     def is_comoving(self) -> bool:
         return self.__is_comoving
@@ -171,6 +216,21 @@ class UnitApplicator:
         if converter is not None:
             return converter(value, **unit_kwargs)
         return value
+
+    def convert_from_base(
+        self,
+        value: np.ndarray | u.Quantity,
+        convention: UnitConvention,
+        unit_kwargs: dict[str, Any] | None = None,
+    ) -> np.ndarray | u.Quantity:
+        """Convert a value in this applicator's base convention to ``convention``."""
+        if not isinstance(value, u.Quantity):
+            return value
+        if convention == UnitConvention.UNITLESS:
+            return value.value
+        if convention == self.__base_convention:
+            return value
+        return self.__convert(value, convention, unit_kwargs or {})
 
     def __convert(
         self, value: u.Quantity, to_: UnitConvention, unit_kwargs: dict[str, Any]

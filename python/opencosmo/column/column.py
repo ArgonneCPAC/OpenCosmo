@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 
     from opencosmo.column.reducer import Reducer
     from opencosmo.index import DataIndex
+    from opencosmo.units import UnitConvention
+    from opencosmo.units.handler import UnitContext
     from opencosmo.units.types import UnitValue
 
 Comparison = Callable[[float, float], bool]
@@ -1113,9 +1115,13 @@ class EvaluatedColumn:
         _dep_map: dict[str, UUID] | None = None,
         no_cache: bool = False,
         _uuid: UUID | None = None,
+        _unit_context: UnitContext | None = None,
+        _is_comoving: bool = True,
         **kwargs: Any,
     ):
         self.__func = func
+        self.__unit_context = _unit_context
+        self.__is_comoving = _is_comoving
         self.__requires = requires
         self.__should_unpack_data = should_unpack_data
         self.__kwargs = kwargs
@@ -1168,6 +1174,8 @@ class EvaluatedColumn:
             _dep_map=dep_map,
             no_cache=self.__no_cache,
             _uuid=uuid,
+            _unit_context=self.__unit_context,
+            _is_comoving=self.__is_comoving,
             **self.__kwargs,
         )
 
@@ -1191,12 +1199,32 @@ class EvaluatedColumn:
             self.__should_unpack_data,
             self.description,
             _dep_map=self.__dep_map,
+            _unit_context=self.__unit_context,
+            _is_comoving=self.__is_comoving,
             **new_kwargs,
         )
 
     @property
     def name(self):
         return function_name(self.__func)
+
+    @property
+    def unit_context(self) -> UnitContext | None:
+        """
+        The unit convention and conversions this column is always evaluated in, or
+        None if it is evaluated in whatever context the dataset is in.
+        """
+        return self.__unit_context
+
+    @property
+    def convention(self) -> UnitConvention | None:
+        if self.__unit_context is None:
+            return None
+        return self.__unit_context.convention
+
+    @property
+    def is_comoving(self) -> bool:
+        return self.__is_comoving
 
     @property
     def requires(self) -> set[UUID]:

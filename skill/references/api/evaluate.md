@@ -27,10 +27,18 @@ ds.evaluate_to_dataset(func, vectorize=False, format="astropy", batch_size=-1,
   materialized. With `insert=False` the function runs **eagerly** over the
   whole dataset right away and a `dict[str, np.ndarray | Quantity]` is
   returned (no sample-row call).
-- Computed outputs are stored as numpy arrays or Quantities and are **not
-  unit-aware**: they do **not** change under [with_units](with_units.md)
-  conversions. Use `select("*", ...)` expressions when you need unit-aware
-  lazy columns.
+- Inserted columns are **pinned to the unit convention active when `evaluate`
+  is called**: the function always receives inputs in that convention, even
+  after a later [with_units](with_units.md) or [write](write.md), so written
+  values match `get_data()`. Unitless outputs never change between
+  conventions. Quantity outputs convert only *towards* "physical": evaluated in
+  "physical" they never change (written as non-comoving); evaluated in
+  "comoving" they are comoving if any length input is comoving (mixed
+  comoving/proper length inputs warn) and keep their units in "scalefree";
+  evaluated in "scalefree" they also drop little h towards "comoving". Explicit
+  unit conversions active at `evaluate` time (e.g. `with_units(x=u.kpc)`) are
+  pinned too; later conversions do not change the function's inputs. Use `select("*", ...)` expressions when
+  you need fully unit-aware lazy columns.
 - Row-wise array outputs: with `insert=True` each row's array is one entry of
   a (possibly multidimensional) column (stacked); with `insert=False` per-row
   arrays are concatenated.
@@ -55,8 +63,9 @@ ds.evaluate_to_dataset(func, vectorize=False, format="astropy", batch_size=-1,
 
 ## Return shape
 `insert=True` → new object of the same type with the new column(s);
-`insert=False` → `dict[str, np.ndarray | Quantity]`. Computed columns do
-**not** change under [with_units](with_units.md) unit conversions.
+`insert=False` → `dict[str, np.ndarray | Quantity]`. Inserted columns stay
+evaluated in their definition convention under [with_units](with_units.md);
+Quantity outputs only convert towards "physical".
 
 ## Examples
 
@@ -120,7 +129,8 @@ ds_e = sub.evaluate(
     ref_fgas=ref_fgas,
 )
 values = ds_e.select("fgas_residual").get_data("numpy")
-# The evaluated column is not unit-aware: it does not change with with_units().
+# The evaluated column is always computed in the convention active above;
+# unitless outputs do not change with with_units().
 
 # Prefer an expression whenever one can express the calculation. For example,
 # log10 of a mass column is a column expression, not an evaluate callback.
@@ -192,6 +202,6 @@ res2 = coll.evaluate_on_dataset(
   time; keep single-row calls cheap. The remaining rows are computed lazily at
   materialization.
 - `evaluate` is **not** a bypass of lazy evaluation: `insert=True` stays lazy
-  (but not unit-aware); only `insert=False` is eager.
+  (and pinned to its definition convention); only `insert=False` is eager.
 - Prefer managed ops (`filter`, `select`, expressions via `select`)
   over `evaluate` when possible.

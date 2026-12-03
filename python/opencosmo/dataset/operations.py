@@ -49,6 +49,7 @@ from opencosmo.plugins.hook import fold
 from opencosmo.spatial import check
 from opencosmo.units.convention import UnitConvention
 from opencosmo.units.converters import get_scale_factor
+from opencosmo.units.get import UnitApplicator
 from opencosmo.uuid import get_string_uuid
 
 if TYPE_CHECKING:
@@ -66,6 +67,7 @@ if TYPE_CHECKING:
     from opencosmo.dataset.state import DatasetState
     from opencosmo.index import DataIndex
     from opencosmo.io.schema import Schema
+    from opencosmo.units.handler import UnitContext
 
 
 def get_data(
@@ -77,14 +79,7 @@ def get_data(
     **kwargs,
 ):
     verify_format(format)
-
-    if state.convention.value == "physical":
-        scale_factor = get_scale_factor(
-            state, state.header.cosmology, state.header.file.redshift
-        )
-        unit_kwargs = {"scale_factor": scale_factor}
-    else:
-        unit_kwargs = {}
+    unit_kwargs = __unit_kwargs(state)
 
     data = __get_data(
         state,
@@ -403,14 +398,7 @@ def rows(
     state: DatasetState,
     include_units: bool = True,
 ):
-    if state.convention.value == "physical":
-        scale_factor = get_scale_factor(
-            state, state.header.cosmology, state.header.file.redshift
-        )
-        unit_kwargs = {"scale_factor": scale_factor}
-    else:
-        unit_kwargs = {}
-
+    unit_kwargs = __unit_kwargs(state)
     for row in __iter_rows(state, unit_kwargs):
         output_data = row
         if not isinstance(output_data, dict):
@@ -572,6 +560,7 @@ def __get_data(
     if unit_kwargs is None:
         unit_kwargs = {}
     state = fold(HookPoint.DatasetInstantiate, DatasetInstantiateCtx(state)).state
+    sort_by = None if (ignore_sort or state.sort_key is None) else state.sort_key[0]
     data = instantiate_dataset(
         state.producers,
         state.column_map,
@@ -579,7 +568,8 @@ def __get_data(
         state.cache,
         state.unit_handler,
         unit_kwargs,
-        None if (ignore_sort or state.sort_key is None) else state.sort_key[0],
+        sort_by,
+        __evaluate_pinned_columns(state, sort_by, unit_kwargs),
     )
     if missing := set(state.columns).difference(data):
         raise RuntimeError(
@@ -593,6 +583,124 @@ def __get_data(
     if state.sort_key is not None and not new_order:
         new_order = [state.sort_key[0]]
     return {name: data[name] for name in new_order}
+
+
+def __unit_kwargs(state: DatasetState) -> dict:
+    if state.convention != UnitConvention.PHYSICAL:
+        return {}
+    scale_factor = get_scale_factor(
+        state, state.header.cosmology, state.header.file.redshift
+    )
+    return {"scale_factor": scale_factor}
+
+
+def __evaluate_pinned_columns(
+    state: DatasetState, sort_by: str | None, unit_kwargs: dict
+) -> dict[UUID, dict[str, np.ndarray]]:
+    """
+    Evaluate the required evaluated columns that are pinned to a unit context other
+    than the current one, and convert their outputs to the current convention.
+    """
+    current_context = state.unit_handler.context
+    current = current_context.convention
+    working_columns = dict(state.column_map)
+    if sort_by is not None and sort_by not in working_columns:
+        sort_uuid = next(
+            (
+                uuid
+                for uuid, producer in state.producers.items()
+                if sort_by in producer.produces
+            ),
+            None,
+        )
+        if sort_uuid is not None:
+            working_columns[sort_by] = sort_uuid
+    pinned: dict[UnitContext, list[EvaluatedColumn]] = defaultdict(list)
+    for uuid in sorted(
+        {uuid for uuid, _ in get_all_required_pairs(state.producers, working_columns)}
+    ):
+        producer = state.producers[uuid]
+        if (
+            not isinstance(producer, EvaluatedColumn)
+            or producer.unit_context is None
+            or producer.unit_context == current_context
+        ):
+            continue
+        pairs = {(uuid, name) for name in producer.produces}
+        cached = state.cache.get_data(pairs).get(uuid, {})
+        if set(cached) != producer.produces:
+            pinned[producer.unit_context].append(producer)
+
+    output: dict[UUID, dict[str, np.ndarray]] = {}
+    for context in sorted(pinned, key=__context_sort_key):
+        base_state = __in_unit_context(state, context)
+        evaluation_kwargs = __unit_kwargs(base_state)
+        for batch in __batch_by_name(pinned[context]):
+            batch_state = dataclasses.replace(
+                base_state,
+                column_map={
+                    name: producer.uuid
+                    for producer in batch
+                    for name in producer.produces
+                    if producer.uuid is not None
+                },
+            )
+            data = __get_data(
+                batch_state, ignore_sort=True, unit_kwargs=evaluation_kwargs
+            )
+            for producer in batch:
+                assert producer.uuid is not None
+                units = producer.get_units({})
+                output[producer.uuid] = {
+                    name: UnitApplicator.pinned(
+                        units.get(name),
+                        context.convention,
+                        state.header.cosmology,
+                        producer.is_comoving,
+                    ).convert_from_base(data[name], current, unit_kwargs)
+                    for name in producer.produces
+                }
+    return output
+
+
+def __context_sort_key(context: UnitContext) -> tuple[str, str, str]:
+    return (
+        context.convention.value,
+        str(context.conversions),
+        str(context.column_conversions),
+    )
+
+
+def __in_unit_context(state: DatasetState, context: UnitContext) -> DatasetState:
+    # Every cached derived or raw value was produced in the current context.
+    derived_names: set[str] = reduce(
+        lambda names, column: names.union(
+            column.produces if not isinstance(column, RawColumn) else set()
+        ),
+        state.producers.values(),
+        set[str](),
+    )
+    return dataclasses.replace(
+        state,
+        unit_handler=state.unit_handler.with_context(context),
+        cache=state.cache.drop(derived_names.union(state.raw_data_handler.columns)),
+        header=state.header.with_units(context.convention),
+        sort_key=None,
+    )
+
+
+def __batch_by_name(producers: list[EvaluatedColumn]) -> list[list[EvaluatedColumn]]:
+    # A replaced column can share an output name with the column that replaced it.
+    batches: list[tuple[set[str], list[EvaluatedColumn]]] = []
+    for producer in producers:
+        for names, batch in batches:
+            if not names.intersection(producer.produces):
+                names.update(producer.produces)
+                batch.append(producer)
+                break
+        else:
+            batches.append((set(producer.produces), [producer]))
+    return [batch for _, batch in batches]
 
 
 def __iter_rows(state: DatasetState, unit_kwargs: dict | None = None):

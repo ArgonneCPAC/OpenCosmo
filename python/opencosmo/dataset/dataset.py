@@ -295,9 +295,13 @@ class Dataset:
         the result as new columns in the dataset.
 
         This function is the equivalent of :py:meth:`with_new_columns <opencosmo.Dataset.with_new_columns>`
-        for cases where the new column is not a simple algebraic combination of existing columns. Unlike
-        :code:`with_new_columns`, this method will evaluate the results immediately and the resulting
-        columns will not change under unit transformations. You may also choose to simply return the result
+        for cases where the new column is not a simple algebraic combination of existing columns. Because
+        the function is not an algebraic expression, OpenCosmo cannot infer how its output transforms
+        between unit conventions. Inserted columns are always evaluated in the unit convention and
+        unit conversions this dataset has when :code:`evaluate` is called, including after a later :code:`with_units` call
+        or when written to disk. Unitless outputs never change between conventions, and Astropy
+        quantity outputs only convert towards the "physical" convention. See
+        :ref:`Evaluated Columns and Unit Conventions` for details. You may also choose to simply return the result
         instead of adding it as a column.
 
         The function can take one of two supported kinds of inputs:

@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 import astropy.units as u
 
-from opencosmo.column.column import RawColumn
+from opencosmo.column.column import EvaluatedColumn, RawColumn
 from opencosmo.io.schema import (
     FileEntry,
     add_metadata,
@@ -49,9 +49,17 @@ def build_derived_writers(
 ) -> None:
     """Add ColumnWriter entries to data_schema for each non-raw, non-cached producer."""
     for producer in producers:
+        # Cached values of a pinned column may be in a convention other than the
+        # one being written, so they are always rewritten from derived_data.
+        is_pinned = (
+            isinstance(producer, EvaluatedColumn) and producer.convention is not None
+        )
         if (
             isinstance(producer, RawColumn)
-            or producer.produces.issubset(cached_data_schema.columns.keys())
+            or (
+                not is_pinned
+                and producer.produces.issubset(cached_data_schema.columns.keys())
+            )
             or not producer.produces.issubset(derived_data.keys())
         ):
             continue
