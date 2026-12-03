@@ -80,6 +80,11 @@ class ColumnCache:
 
     Internal storage uses (producer_uuid, column_name) tuples as keys so that multiple
     producers that happen to produce a column with the same name are kept separate.
+
+    Every cache derived from the same root shares one set of claimed producer UUIDs.
+    Sibling states never see each other's producers but can exchange data through
+    this cache tree, so new producers must be minted against the shared claims to
+    avoid two different producers landing on the same cache key.
     """
 
     def __init__(
@@ -90,8 +95,10 @@ class ColumnCache:
         derived_index: DataIndex | None,
         parent: ref[ColumnCache] | None,
         children: list[ref[ColumnCache]] | None,
+        claimed_uuids: set[UUID],
     ):
         self.__cached_data = cached_data
+        self.__claimed_uuids = claimed_uuids
         self.__registered_column_groups = registered_column_groups
         self.__descriptions = column_descriptions
         self.__derived_index = derived_index
@@ -113,7 +120,7 @@ class ColumnCache:
 
     @classmethod
     def empty(cls):
-        return ColumnCache({}, {}, {}, None, None, [])
+        return ColumnCache({}, {}, {}, None, None, [], set())
 
     @property
     def columns(self) -> set[str]:
@@ -132,8 +139,15 @@ class ColumnCache:
             return set()
         return set().union(*self.__registered_column_groups.values())
 
+    @property
+    def claimed_uuids(self) -> frozenset[UUID]:
+        return frozenset(self.__claimed_uuids)
+
+    def claim_uuids(self, uuids: Iterable[UUID]) -> None:
+        self.__claimed_uuids.update(uuids)
+
     def create_child(self) -> ColumnCache:
-        return ColumnCache({}, {}, {}, None, ref(self), [])
+        return ColumnCache({}, {}, {}, None, ref(self), [], self.__claimed_uuids)
 
     def make_schema(self, columns_to_uuid: dict[str, UUID]) -> Schema:
         data = {}
@@ -181,7 +195,9 @@ class ColumnCache:
                 if comm.Get_rank() == 0:
                     all_data = all_data[reorder_map]
                 new_data[(uuid, name)] = scatter_data(all_data, length, comm)
-        return ColumnCache(new_data, {}, self.__descriptions, None, None, None)
+        return ColumnCache(
+            new_data, {}, self.__descriptions, None, None, None, self.__claimed_uuids
+        )
 
     def __push_down(self, data: dict[CacheKey, np.ndarray]):
         pairs_to_keep = self.registered_pairs.intersection(data.keys()).difference(
@@ -282,7 +298,7 @@ class ColumnCache:
             for name, desc in self.__descriptions.items()
             if name not in names_to_drop
         }
-        return ColumnCache(data, {}, descriptions, None, None, [])
+        return ColumnCache(data, {}, descriptions, None, None, [], self.__claimed_uuids)
 
     def request(
         self, pairs: set[CacheKey], index: DataIndex | None
@@ -319,7 +335,7 @@ class ColumnCache:
             raise ValueError(
                 "Tried to take more elements than the length of the cache!"
             )
-        new_cache = ColumnCache({}, {}, {}, index, ref(self), [])
+        new_cache = ColumnCache({}, {}, {}, index, ref(self), [], self.__claimed_uuids)
         self.__children.append(ref(new_cache))
         return new_cache
 

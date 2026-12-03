@@ -123,7 +123,6 @@ def add_columns(
     unit_handler: UnitHandler,
     cache: DataCache,
     name_to_uuid: ColumnMap,
-    all_known_uuids: set[UUID],
     sorted_index: np.ndarray | None,
     descriptions: dict[str, str],
     new_columns: Mapping[str, Any],
@@ -136,6 +135,8 @@ def add_columns(
     ) and not allow_overwrite:
         raise ValueError(f"Some columns are already in the dataset: {inter}")
 
+    all_known_uuids = set(producers) | cache.claimed_uuids
+
     (
         new_derived_columns,
         new_in_memory_columns,
@@ -146,6 +147,7 @@ def add_columns(
         new_columns, name_to_uuid, all_known_uuids, descriptions, ds_length
     )
 
+    cache.claim_uuids(new_derived_columns)
     new_unit_handler = unit_handler.with_static_columns(**new_static_units)
     new_producers = producers | new_derived_columns
 

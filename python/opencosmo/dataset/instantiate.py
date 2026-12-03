@@ -153,12 +153,13 @@ def instantiate_dataset(
 
     # Determine which raw columns still need to be fetched from the handler.
     cached_uuids = set(cached_data.keys())
+    required_uuids = {uuid for (uuid, _) in required_pairs}
     raw_columns = [
         col
         for col in column_producers.values()
         if isinstance(col, RawColumn)
         and col.uuid not in cached_uuids
-        and col.name in {name for (_, name) in required_pairs}
+        and col.uuid in required_uuids
     ]
     # Own the dictionary before replacing entries; do not copy its arrays.
     raw_data = dict(raw_data_handler.get_data({col.name for col in raw_columns}))

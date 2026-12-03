@@ -708,7 +708,6 @@ def __with_new_columns(
         state.unit_handler,
         state.cache,
         state.column_map,
-        set(state.producers),
         get_sorted_index(state),
         descriptions,
         new_columns,

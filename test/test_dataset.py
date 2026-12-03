@@ -930,6 +930,43 @@ def test_with_new_columns_overwrite(input_path):
     assert np.all(np.isclose(overwritten, np.log10(original)))
 
 
+def test_sibling_derived_columns_do_not_share_cache(input_path):
+    ds = oc.open(input_path).take(100)
+    mass = ds.select("fof_halo_mass").get_data("numpy")
+
+    doubled = ds.with_new_columns(scaled=oc.col("fof_halo_mass") * 2)
+    tripled = ds.with_new_columns(scaled=oc.col("fof_halo_mass") * 3)
+
+    assert np.allclose(doubled.select("scaled").get_data("numpy"), mass * 2)
+    assert np.allclose(tripled.select("scaled").get_data("numpy"), mass * 3)
+
+
+def test_sibling_in_memory_columns_do_not_share_cache(input_path):
+    ds = oc.open(input_path).take(100)
+    values = np.arange(len(ds), dtype=float)
+
+    first = ds.with_new_columns(extra=values).with_new_columns(
+        scaled=oc.col("extra") * 2
+    )
+    second = ds.with_new_columns(extra=values + 1).with_new_columns(
+        scaled=oc.col("extra") * 2
+    )
+
+    assert np.allclose(first.select("scaled").get_data("numpy"), values * 2)
+    assert np.allclose(second.select("scaled").get_data("numpy"), (values + 1) * 2)
+
+
+def test_readd_dropped_in_memory_column(input_path):
+    ds = oc.open(input_path).take(100)
+    values = np.arange(len(ds), dtype=float)
+
+    ds = ds.with_new_columns(extra=values)
+    ds.select("extra").get_data("numpy")
+    ds = ds.drop("extra").with_new_columns(extra=values + 1)
+
+    assert np.allclose(ds.select("extra").get_data("numpy"), values + 1)
+
+
 def test_evaluate_overwrite(input_path):
     ds = oc.open(input_path)
 
