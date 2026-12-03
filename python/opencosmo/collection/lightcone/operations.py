@@ -453,7 +453,7 @@ def add_new_columns(
         raw = {name: raw_data[inverse] for name, raw_data in raw.items()}
 
     raw_child_columns = set(state.leaves[0][1].columns) | set(raw.keys())
-    _, child_scoped = partition_columns(derived, raw_child_columns, state.scope)
+    _, child_scoped, _ = partition_columns(derived, raw_child_columns, state.scope)
     new_scope = state.scope.add(derived, raw_child_columns)
 
     split_points = np.cumsum([len(leaf) for _, leaf in state.leaves])[:-1]
