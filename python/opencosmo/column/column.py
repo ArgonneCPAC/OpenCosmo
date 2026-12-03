@@ -1325,6 +1325,20 @@ def _evaluate_scalar(scalar: DerivedScalarValue, data: dict[str, np.ndarray]) ->
     return scalar.evaluate(data)
 
 
+def _evaluate_operand(operand: Any, columns: dict[str, np.ndarray]) -> Any:
+    match operand:
+        case Column(lhs=str() as name, rhs=None, operation=operation) if (
+            operation is ident
+        ):
+            return columns[name]
+        case Column():
+            return operand.evaluate(columns)
+        case DerivedScalarValue():
+            return _evaluate_scalar(operand, columns)
+        case _:
+            return operand
+
+
 class ColumnMask:
     """
     A mask is a class that represents a mask on a column. ColumnMasks evaluate
@@ -1359,37 +1373,12 @@ class ColumnMask:
         return requires_names
 
     def apply(self, columns: dict[str, np.ndarray]):
-        left: Any
-        match self.left:
-            case Column():
-                if self.left.rhs is None and self.left.operation is ident:
-                    assert isinstance(self.left.lhs, str)
-                    left = columns[self.left.lhs]
-                else:
-                    left = self.left.evaluate(columns)
-            case DerivedScalarValue():
-                left = _evaluate_scalar(self.left, columns)
-            case _:
-                left = self.left
-
-        right_selected = False
-        right: Any
-        match self.right:
-            case Column():
-                assert isinstance(self.right.lhs, str)
-                if self.right.rhs is None and self.right.operation is ident:
-                    right = columns[self.right.lhs]
-                else:
-                    right = self.right.evaluate(columns)
-                right_selected = True
-            case DerivedScalarValue():
-                right = _evaluate_scalar(self.right, columns)
-            case _:
-                right = self.right
+        left = _evaluate_operand(self.left, columns)
+        right = _evaluate_operand(self.right, columns)
         if (
             isinstance(left, u.Quantity)
             and not isinstance(right, u.Quantity)
-            and not right_selected
+            and not isinstance(self.right, Column)
         ):
             return self.operator(left.value, right)
         result = self.operator(left, right)

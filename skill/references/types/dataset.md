@@ -54,6 +54,7 @@ ds = (
 data = ds.get_data()  # astropy QTable by default
 data = ds.get_data("numpy")  # dict[str, ndarray]; also pandas/polars/arrow/jax
 data = ds.get_data(wrap_single=True)  # force table even for one column
+data = ds.get_data(unpack=False, wrap_single=True)  # table even for one row
 ```
 
 Key signatures:

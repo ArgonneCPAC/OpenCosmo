@@ -110,13 +110,17 @@ with oc.open(path) as ds:
         .select("fof_halo_mass", "sod_halo_cdelta")
         .take(1000, at="start")
     )
-    table = query.get_data(format="astropy", wrap_single=True)
+    table = query.get_data(format="astropy", unpack=False, wrap_single=True)
 ```
 
 `take` defaults to **random**, not head. Specify `at` when intent matters.
-`get_data` normally unwraps single-column results; use `wrap_single=True` for a
-stable standard table/dictionary container. Scalar selections and map results
-have their own shapes.
+`get_data` has two independent shape flags. `wrap_single=False` (default)
+unwraps single-**column** results to a bare column. `unpack=True` (default)
+collapses length-1 values to scalars, so a filter that happens to leave **one
+row** returns a dict of scalars instead of a table, even with
+`wrap_single=True`. When code must always receive a table/dict container, pass
+`unpack=False, wrap_single=True`. Scalar-reduction selections return scalars
+either way. Map results have their own shapes.
 
 ## Metadata first
 
