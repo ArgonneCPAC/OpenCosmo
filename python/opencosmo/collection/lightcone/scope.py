@@ -3,10 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from opencosmo.column.column import EvaluatedColumn, RawColumn, _contains_scalar
 from opencosmo.uuid import get_raw_column_uuid
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from uuid import UUID
 
     from opencosmo.column.column import ConstructedColumn
@@ -41,6 +44,7 @@ class SelectPlan:
     child_positional: set[str]
     child_additional: set[str]
     child_scoped: dict[str, ConstructedColumn] = field(default_factory=dict)
+    array_args: dict[str, np.ndarray] = field(default_factory=dict)
     hidden_additions: set[str] = field(default_factory=set)
 
 
@@ -85,7 +89,7 @@ class LightconeScope:
 
     def add(
         self,
-        new_columns: dict[str, ConstructedColumn],
+        new_columns: Mapping[str, ConstructedColumn],
         child_columns: set[str],
     ) -> LightconeScope:
         """
@@ -111,7 +115,7 @@ class LightconeScope:
         LightconeScope
             A new scope with scoped columns added.
         """
-        scoped, _ = partition_columns(new_columns, child_columns, self)
+        scoped, _, _ = partition_columns(new_columns, self)
         if not scoped:
             return self
 
@@ -238,9 +242,7 @@ class LightconeScope:
         SelectPlan
             The routing decision; see field docstrings on ``SelectPlan``.
         """
-        scoped, child_scoped = partition_columns(
-            derived_columns, raw_child_columns, self
-        )
+        scoped, child_scoped, array_args = partition_columns(derived_columns, self)
 
         previous_scope_names = self.names()
         kept_scope_names = (positional & previous_scope_names) | set(scoped.keys())
@@ -258,6 +260,7 @@ class LightconeScope:
             child_additional=set(scope_deps),
             child_scoped=child_scoped,
             hidden_additions=hidden_additions,
+            array_args=array_args,
         )
 
     def scalar_names(self) -> set[str]:
@@ -273,10 +276,11 @@ class LightconeScope:
 
 
 def partition_columns(
-    new_columns: dict[str, ConstructedColumn],
-    child_columns: set[str],
+    new_columns: Mapping[str, ConstructedColumn | np.ndarray],
     scope: LightconeScope | None = None,
-) -> tuple[dict[str, ConstructedColumn], dict[str, ConstructedColumn]]:
+) -> tuple[
+    dict[str, ConstructedColumn], dict[str, ConstructedColumn], dict[str, np.ndarray]
+]:
     """
     Classify new columns into scoped (contain scalars or depend on scope names) and child-scoped.
 
@@ -297,12 +301,15 @@ def partition_columns(
     if scope is None:
         scope = LightconeScope()
 
-    scoped = {}
+    scoped: dict[str, ConstructedColumn] = {}
     child_scoped = {}
+    array_args = {}
     scope_names = scope.names()
 
     for name, col in new_columns.items():
-        if _contains_scalar(col):
+        if isinstance(col, np.ndarray):
+            array_args[name] = col
+        elif _contains_scalar(col):
             scoped[name] = col
         else:
             col_deps = col.requires_names
@@ -315,4 +322,4 @@ def partition_columns(
                 col.produces if isinstance(col, EvaluatedColumn) else {name}
             )
 
-    return scoped, child_scoped
+    return scoped, child_scoped, array_args

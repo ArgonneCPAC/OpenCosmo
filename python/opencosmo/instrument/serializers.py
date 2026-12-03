@@ -3,6 +3,8 @@ from __future__ import annotations
 import operator
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
@@ -59,12 +61,25 @@ def __columns_to_wire(
     )
 
 
+def __pop_arrays(derived_columns):
+    value_names = []
+    new_derived = {}
+    for name, column in derived_columns.items():
+        if isinstance(column, np.ndarray):
+            value_names.append(name)
+        else:
+            new_derived[name] = column
+    return value_names, new_derived
+
+
 def serialize_select(columns, mode, derived_columns) -> DatasetSelectMessage:
     from opencosmo import serde
     from opencosmo.serde.live import from_column_or_scalar
 
+    value_names, derived_columns = __pop_arrays(derived_columns)
+
     return serde.DatasetSelectMessage(
-        columns=__columns_to_wire(columns),
+        columns=__columns_to_wire(list(columns) + value_names),
         mode=mode,
         derived_columns={
             name: from_column_or_scalar(value)

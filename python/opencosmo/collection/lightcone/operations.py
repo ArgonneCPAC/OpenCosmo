@@ -20,7 +20,6 @@ from opencosmo.column import col
 from opencosmo.column.column import (
     Column,
     DerivedScalarValue,
-    EvaluatedColumn,
     mask_contains_scalar,
     resolve_mask_scalars,
 )
@@ -413,7 +412,7 @@ def with_new_columns(
 
 def add_new_columns(
     state: LightconeState,
-    columns: Mapping[str, ConstructedColumn | np.ndarray | u.Quantity],
+    columns: Mapping[str, ConstructedColumn | np.ndarray],
     descriptions: str | dict[str, str] | None = None,
     allow_overwrite: bool = False,
     mode: Literal["local", "global"] = "global",
@@ -422,42 +421,37 @@ def add_new_columns(
     Mapping form of :py:func:`with_new_columns`. Column names are data here, so
     they cannot collide with the option parameters.
     """
+    scoped, child_scoped, array_args = partition_columns(dict(columns), state.scope)
+
     if descriptions is None:
         descriptions = {}
-    if any(isinstance(col, DerivedScalarValue) for col in columns.values()):
+    if any(isinstance(col, DerivedScalarValue) for col in scoped.values()):
         raise ValueError(
             "Scalar values cannot be added to an existing dataset, but can be retrieved with Dataset.select()"
         )
     reducer = default_reducer(mode)
-    columns = {
+    scoped = {
         k: v.with_reducer(reducer) if isinstance(v, Column) else v
-        for k, v in columns.items()
+        for k, v in scoped.items()
     }
-    derived: dict[str, ConstructedColumn] = {}
-    raw: dict[str, np.ndarray] = {}
-    for name, column in columns.items():
-        if isinstance(column, (Column, EvaluatedColumn)):
-            derived[name] = column
-        elif not isinstance(column, np.ndarray):
-            raise TypeError(f"Invalid column type: {type(columns)}")
-        elif len(column) != len(state):
+
+    for name, vals in array_args.items():
+        if len(vals) != len(state):
             raise ValueError(
-                f"New column {name} has length {len(column)} but this dataset "
+                f"New column {name} has length {len(vals)} but this dataset "
                 f"has length {len(state)}"
             )
-        else:
-            raw[name] = column
+    sort_index = get_sort_index(state, True)
 
-    if (sort_index := get_sort_index(state)) is not None:
-        inverse = np.argsort(sort_index)
-        raw = {name: raw_data[inverse] for name, raw_data in raw.items()}
+    array_args = {
+        name: array_args[sort_index] for name, array_args in array_args.items()
+    }
 
-    raw_child_columns = set(state.leaves[0][1].columns) | set(raw.keys())
-    _, child_scoped = partition_columns(derived, raw_child_columns, state.scope)
-    new_scope = state.scope.add(derived, raw_child_columns)
+    raw_child_column_names = set(state.leaves[0][1].columns) | set(array_args.keys())
+    new_scope = state.scope.add(scoped, raw_child_column_names)
 
     split_points = np.cumsum([len(leaf) for _, leaf in state.leaves])[:-1]
-    raw_split = {name: np.split(arr, split_points) for name, arr in raw.items()}
+    raw_split = {name: np.split(arr, split_points) for name, arr in array_args.items()}
     leaves = tuple(
         (
             key,
@@ -627,10 +621,17 @@ def reorder_leaves(
     )
 
 
-def get_sort_index(state: LightconeState) -> np.ndarray | None:
-    """Physical row positions in sorted order, or None if the lightcone is unsorted."""
+def get_sort_index(
+    state: LightconeState, inverse: bool = False
+) -> np.ndarray | slice | None:
+    """
+    Physical row positions in sorted order, or None if the lightcone is unsorted.
+
+    If invser = true, return the inverse transformation
+
+    """
     if state.sort_key is None:
-        return None
+        return np.s_[:]
     column, invert = state.sort_key
     data = np.concatenate(
         [
@@ -640,7 +641,10 @@ def get_sort_index(state: LightconeState) -> np.ndarray | None:
     )
     if invert:
         data = -data
-    return np.argsort(data)
+    sort = np.argsort(data)
+    if inverse:
+        return np.argsort(sort)
+    return sort
 
 
 def take_rows_unsorted(state: LightconeState, rows: DataIndex) -> LightconeState:
@@ -812,6 +816,6 @@ def __prune_empty(
 
 def __sorted_to_physical(state: LightconeState, index: DataIndex) -> DataIndex:
     sort_index = get_sort_index(state)
-    if sort_index is None:
+    if not isinstance(sort_index, np.ndarray):
         return index
     return np.sort(sort_index[into_array(index)])
