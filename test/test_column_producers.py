@@ -175,7 +175,7 @@ def test_lightcone_scope_registration_reuses_expression() -> None:
 def test_scope_routes_evaluated_producer_and_binds_all_output_names() -> None:
     scope = LightconeScope().add({"avg": col("x").mean()}, {"x"})
     expression = __evaluated()
-    scoped, child, _ = partition_columns({"registration_key": expression}, {"x"}, scope)
+    scoped, child, _ = partition_columns({"registration_key": expression}, scope)
     assert scoped["registration_key"] is expression
     assert not child
     updated = scope.add(scoped, {"x"})
