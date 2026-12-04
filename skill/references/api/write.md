@@ -1,7 +1,7 @@
 # write — persist datasets/collections
 
 ## Use case
-Write a `Dataset` or collection to an OpenCosmo HDF5 file.
+Write a `Dataset`, collection, or `PowerSpectrum` to an OpenCosmo HDF5 file.
 The dataset stays lazy until write time; write after transformations so only
 the final selection is persisted.
 
@@ -19,9 +19,11 @@ oc.io.write_parquet(path, to_write, overwrite: bool = False, **kwargs)  # requir
   `overwrite=False`; `FileNotFoundError` if the parent directory is missing.
 - Output structure is determined from the object. Under MPI, all ranks must
   call `write` together.
-- `compress=True` applies HDF5 compression where applicable.
+- `compress=True` applies HDF5/Blosc compression where applicable; pass
+  `compress=False` to write uncompressed data.
 - Works for `Dataset`, `Lightcone`, `StructureCollection`,
-  `SimulationCollection`, `HealpixMap`, and `ParticleCollection`.
+  `SimulationCollection`, `HealpixMap`, `ParticleCollection`, and
+  `PowerSpectrum` (first rank only under MPI).
 
 ## Examples
 ```python

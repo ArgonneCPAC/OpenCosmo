@@ -35,6 +35,39 @@ lc.units, lc.descriptions, lc.region, lc.sorted_by
 lc.get_pixels(nside=64)  # HEALPix pixels (nested) covered by the lightcone
 ```
 
+## Geometry and coordinates
+
+Lightcone positions are **observer-centred**: `fof_halo_center_x/y/z` (and the
+corresponding `gal_center_*`) are measured from the observer, so their norm is
+the line-of-sight distance (comoving distance in the comoving convention).
+Compute distances from these unit-aware columns rather than treating a
+coordinate as a distance:
+
+```python
+from opencosmo.column import norm_cols
+
+distance = norm_cols("fof_halo_center_x", "fof_halo_center_y", "fof_halo_center_z")
+```
+
+Other common columns:
+
+- `redshift` is the row redshift; use it for cosmology calculations.
+- `theta` and `phi` are the spherical colatitude and longitude in **radians**
+  (`theta = pi/2 - dec_rad`, `phi = ra_rad` for the usual sky orientation).
+  `ra` and `dec` are degrees. Use `ra`/`dec` for sky operations.
+- `chi` is not unit-aware. In the HACC lightcones its value is the comoving
+  line-of-sight distance in **Mpc/h**, independent of the current convention.
+  Verify it against `cosmology.comoving_distance(redshift)` before using it,
+  and prefer the unit-aware coordinate norm.
+
+For an observed angular size, the physical convention gives a proper radius
+and `norm_cols(...) = a*chi = D_A` for a flat cosmology. Thus
+`theta = (R / norm_cols(...) * u.rad).to(u.arcmin)` is a convention-safe
+expression (the ratio is the same in every convention). In the comoving
+convention, the equivalent expression uses `D_A = norm / (1 + z)`, or
+`ds.cosmology.angular_diameter_distance(redshift)`. Do not apply the
+Euclidean small-angle formula with a comoving radius and no `(1+z)` factor.
+
 ## Stacking and whole-lightcone reductions
 
 - `get_data()` **stacks** all remaining children into one table (ordered by

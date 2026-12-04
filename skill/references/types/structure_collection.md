@@ -95,6 +95,16 @@ collection = collection.filter(oc.col("fof_halo_mass") > 1e14)  # rebuilds links
 collection = collection.evaluate(gas_fraction)  # inserts column
 ```
 
+## Callback input shapes
+
+For `evaluate`, properties columns are scalars, linked particle columns are
+1-D arrays of the object's rows, and profile columns are typically `(1,
+n_bins)` arrays (use `np.ravel`). Unique column names from nested datasets can
+be named directly as callback arguments; results are inserted into the
+properties dataset by default. A nested `dataset=` path inserts into that
+nested collection. See [evaluate](../api/evaluate.md#callback-input-shapes-for-linked-data)
+for details and a validation strategy.
+
 ## Limitations
 
 - **`get_data` is NOT supported on `StructureCollection`** — call it on

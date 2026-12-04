@@ -14,7 +14,7 @@ ds.filter(*masks: boolean column expressions,
 ```python
 massive = oc.col("fof_halo_mass") > 1e14 * u.Msun
 fast = oc.col("fof_halo_com_vx") < -500 * u.km / u.s
-ds = ds.filter(massive & fast)  # masks combine with &, |, ~
+ds = ds.filter(massive & fast)  # masks combine with &, | (no ~)
 ds = ds.filter(oc.col("fof_halo_id").isin([1, 5, 42]))
 ```
 
@@ -88,6 +88,8 @@ collection = collection.filter(oc.col("fof_halo_mass") > 1e14 * u.Msun)
 ```
 
 ## Pitfalls
+- There is no `~mask` operator. Negate the comparison itself (`col != value`,
+  `col <= value`) rather than inverting a mask.
 - Calling `filter()` with no masks returns the dataset unchanged.
 - Mask columns must exist in the dataset being filtered. Filter before `select`
   or `drop` removes them.

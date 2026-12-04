@@ -25,7 +25,10 @@ Always check OpenCosmo is installed, and that its version matches the version in
 python -c "import opencosmo; print(opencosmo.__version__)"
 ```
 
-If the major or minor version of the library does not match the the version in the skill metadata, warn the user about the mismatch but continue.
+If the major or minor version of the library does not match the the version in
+the skill metadata, warn the user about the mismatch but continue. If bare
+`python` is not the environment containing OpenCosmo, use the project's runner
+(for example `uv run python`, or the active virtualenv's interpreter).
 
 
 ## Workflow: plan the query before materializing
@@ -34,7 +37,9 @@ If the major or minor version of the library does not match the the version in t
    file count or filenames alone do not determine the returned type.
 2. **Inspect metadata, not row data.** Discover available columns, descriptions,
    units, parameter blocks, cosmology, redshifts, and child keys. Do not call
-   `.data`, `.rows()`, or `get_data()` just to discover the schema.
+   `.data`, `.rows()`, or `get_data()` just to discover the schema. When
+   combining products (catalog + map, hydro + gravity-only, multiple files),
+   check that their simulation names and cosmologies are compatible.
 3. **Choose units and restrict the science sample.** Apply spatial/redshift
    bounds and filters before expensive derived calculations. Numeric thresholds
    use current units. Do not move a filter across a reduction if that changes
@@ -51,6 +56,8 @@ If the major or minor version of the library does not match the the version in t
    query)` can write a transformed object directly; no preliminary `get_data`.
 7. **Execute and check the result.** Verify shape, units, row alignment, empty
    samples, and optional dependencies on a small representative query first.
+   Check sentinel values and physical bin semantics (for example profile radii
+   are bin upper edges) before interpreting numbers.
 
 NumPy inside a managed callback is appropriate when expressions cannot express
 that computation. This is not a prohibition on external scientific algorithms.
@@ -180,6 +187,14 @@ Paths below are relative to this `SKILL.md`. Load only those needed for the task
   resolution changes, map cutouts and output formats.
 - [PowerSpectrum](references/types/power_spectrum.md): components, steps, errors.
 
+### Data conventions and recipes
+
+- [Data conventions](references/data_notes.md): HACC mass definitions,
+  sentinels, profile bins, units, and lightcone geometry.
+- [Analysis recipes](references/analysis/recipes.md): number densities,
+  binned fractions, member aggregation, stacked profiles, map apertures, and
+  paired power-spectrum ratios.
+
 ### MPI and analysis integrations
 
 - [MPI](references/mpi.md): **read before parallel code**; collective participation,
@@ -200,6 +215,9 @@ Paths below are relative to this `SKILL.md`. Load only those needed for the task
 - Are only necessary columns/children read, and materialization justified?
 - Are callbacks pure and valid on a sample row/batch, including empty inputs?
 - Are return shapes, matched rows, and collection-specific limitations checked?
+  Use `unpack=False` when a one-row result must remain a table.
+- Are combined products from the same simulation, and are sentinels and bin
+  semantics (e.g. profile radii are upper edges) handled?
 - Under MPI, do **all ranks** enter collectives, even if only root uses the result?
 
 Written for OpenCosmo 1.4.7; check installed signatures if your version differs.

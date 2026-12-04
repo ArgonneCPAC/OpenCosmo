@@ -61,6 +61,26 @@ ds.evaluate_to_dataset(func, vectorize=False, format="astropy", batch_size=-1,
 | `ParticleCollection` | Only `evaluate_on_dataset(func, dataset: str, vectorize=True, format="astropy", insert=True, batch_size=-1, ...)` — note `vectorize` defaults to **True**; `dataset` is required. No plain `evaluate`. |
 | `HealpixMap` | `evaluate(func, format="numpy", vectorize=False, insert=True, **kw)` — note `format` defaults to `"numpy"`. |
 
+## Callback input shapes for linked data
+
+For `StructureCollection.evaluate`, the callback runs once per structure:
+
+- Properties-dataset columns arrive as scalars (or 0-d Quantities).
+- Linked particle columns arrive as one-dimensional arrays containing that
+  object's rows.
+- Linked profile columns usually arrive as **`(1, n_bins)`** arrays; use
+  `np.ravel` before treating them as a 1-D profile.
+- Columns of a **nested** collection (for example `gal_mass_star` in a
+  `galaxies` collection) can be named directly as callback arguments when the
+  name is unique; the dataset is inferred. Results insert into the properties
+  dataset by default.
+- `dataset="galaxies.star_particles"` (a nested path) inserts the result into
+  the nested `galaxies` collection, not into a new key containing a dot.
+
+Validate the callback on a small `take(..., at="start")`, including empty or
+short linked arrays. Use `format="numpy"` when the callback only needs plain
+arrays; use the default astropy format when it needs units.
+
 ## Return shape
 `insert=True` → new object of the same type with the new column(s);
 `insert=False` → `dict[str, np.ndarray | Quantity]`. Inserted columns stay

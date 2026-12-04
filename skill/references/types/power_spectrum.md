@@ -24,10 +24,10 @@ ps.components  # tuple of component names, e.g. ('agn', 'cdm', 'total', ...)
 ps.steps  # simulation step numbers
 ps.redshifts  # redshift of each step
 ps.k  # mean wavenumber per bin, shape (n_k,), comoving
-ps.n_modes  # independent modes per bin; sampling error ~ P/sqrt(n_modes)
+ps.n_modes  # independent modes per bin
 ps.parameters  # dict of measurement parameters (the "power_spectrum"
 # header block) — inspect keys, don't hard-code,
-# e.g. ps.parameters.get("shot_noise_subtracted")
+# e.g. ps.parameters.get("shot_noise_subtracted") or "k_max"
 ps.header.parameters  # full header; ps.cosmology / ps.simulation also work
 ```
 
@@ -54,6 +54,7 @@ pks = ps.get_data(format="numpy")  # dict[str, ndarray]; also pandas/polars/arro
 pk = ps.select("cdm").with_steps(624).get_data()  # single component+step -> (1, n_k)
 pks = ps.with_redshifts([0, 0.5]).get_data()  # subset of steps; "redshift" column kept
 err = ps.select("cdm").get_data(return_error=True)  # also sampling error from n_modes
+oc.write("pk.hdf5", ps.with_redshifts([0, 0.5]))  # write a selection
 ```
 
 Shapes: `select("total").get_data()` → `(n_steps, n_k)`; a single component at
@@ -67,11 +68,27 @@ Opens in the **comoving** convention (k in 1/Mpc, P in Mpc^3).
 `"unitless"`; requesting `"physical"` **raises an error** because power spectra
 are comoving quantities.
 
+## Errors and paired simulations
+
+`return_error=True` gives the **single-spectrum** sampling error
+`sigma_P = P / sqrt(n_modes)`. Use it for one spectrum.
+
+Do **not** propagate those errors as independent when taking a ratio of two
+runs that share initial conditions (for example hydro and gravity-only twins):
+their cosmic variance largely cancels, and independent propagation can
+overestimate the ratio error by orders of magnitude. For such ratios, reject
+bins with too few modes (e.g. `n_modes < 100`) and bins beyond the measured
+`ps.parameters["k_max"]`, and judge smoothness/noise from the ratio itself.
+`n_modes` and `parameters` are on the same step/k grid as `k` and
+`get_data()`.
+
 ## Limitations
 
 - No row-level operations (no filter/take/sort/bound/evaluate); select by
-  component/step/redshift only.
-- Not distributed under MPI — identical on every rank; not a lazy facade.
+  component/step/redshift only. `oc.write(path, ps)` writes the selected
+  spectrum and can be reopened with `oc.open`.
+- Not distributed under MPI — identical on every rank; not a lazy facade. Under
+  MPI only the first rank writes.
 - Optional output formats need their packages installed (same as `Dataset`).
 
 ## Common API reference

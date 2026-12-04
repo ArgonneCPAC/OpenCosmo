@@ -28,7 +28,9 @@ column. `select` changes visible names; expressions can supply inferred units;
 Descriptions may be absent, including for columns created with `select`.
 
 Metadata is not a substitute for validating data (sentinels, finite values,
-empty samples). Only read values when that validation is necessary.
+empty samples). Only read values when that validation is necessary. For common
+HACC mass definitions, sentinel conventions, profile bins, and lightcone
+coordinates, see [data conventions](data_notes.md).
 
 ## Header exports: inspect keys, then values
 
@@ -79,6 +81,28 @@ data type, lightcone flag, step/redshift when supplied, and base file-unit
 convention. This is different from current per-column units. `header.to_dict()`
 returns a structured serialization payload, **not** the same view as
 `header.parameters`; use the latter for scientific access.
+
+## Check that products belong together
+
+Opening multiple files does not prove that they describe the same simulation.
+Before cross-correlating or comparing them, compare identifiers and cosmology:
+
+```python
+def simulation_name(obj):
+    simulation = obj.header.parameters.get("simulation")
+    if isinstance(simulation, dict):
+        return simulation.get("name")
+    return getattr(simulation, "name", None)
+
+
+names = {key: simulation_name(child) for key, child in collection.items()}
+if simulation_name(lc) != simulation_name(sky_map):
+    raise ValueError("Products come from different simulations")
+```
+
+For a `SimulationCollection`, inspect each member's `header`. For hydro versus
+gravity-only power spectra, check matching box sizes, k grids, and steps. This
+matters scientifically even though OpenCosmo will open the files successfully.
 
 ## Cosmology and units
 

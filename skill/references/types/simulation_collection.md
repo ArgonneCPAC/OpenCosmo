@@ -42,6 +42,12 @@ Most operations **map across all children** and return a new collection
   `take_range`, `take_rows`, `sort_by`, `bound(region)`, `with_units`,
   `evaluate(func, datasets=None, insert=False, ...)`.
 - `datasets=` restricts an operation to named members only.
+- `take_rows(rows)` on a matched collection takes rows from the active source
+  and keeps the matching rows in the other members. Without a match, rows apply
+  per member.
+- `with_new_columns(**columns)` realigns a matched collection before adding
+  arrays, so per-member arrays sized to the matched rows remain valid after
+  `filter` or `take` on the active source.
 
 ## match / clear_match
 
