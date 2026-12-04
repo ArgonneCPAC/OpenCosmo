@@ -69,3 +69,24 @@ Files open in the **comoving** convention by default. `.with_units("physical")`
 and `.with_units("unitless")` work; `.with_units("scalefree")` raises
 `ValueError` for these catalogs. Derived columns from redshift (e.g. absolute
 magnitudes) work via `select` as usual.
+
+## Logarithmic columns and central/satellite flags
+
+Stellar masses, sSFRs, and magnitudes are stored as logarithmic units
+(`dex(...)`, `mag(AB)`). Thresholds and bin edges are *not* ordinary linear
+numbers while those units are active.
+
+- For plain log10 thresholds and histogram edges, use
+  `lc = lc.with_units("unitless")`. Then `logsm_obs` is log10(Msun),
+  `logssfr_obs` is log10(sSFR/yr), and magnitude columns are plain AB
+  magnitudes.
+- With the logarithmic units active, quantity edges can work with `hist1d`
+  (`bins=edges * lc.units["logsm_obs"]`), but `binned_statistic` does not
+  support `dex` inputs. The unitless route is simpler for both helpers.
+- Color expressions work with logarithmic units:
+  `g_minus_r=oc.col("lsst_g") - oc.col("lsst_r")`.
+- `central` is a flag: `1` for centrals, `0` for satellites (verify with
+  `lc.descriptions["central"]`).
+
+See [statistics](statistics.md) for edge and count conventions and
+[recipes](recipes.md#fractions-in-bins) for quiescent fractions.

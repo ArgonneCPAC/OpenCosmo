@@ -31,6 +31,20 @@ ds = ds.with_units()  # clears existing conversions
   `ValueError: Cannot convert values with units solMass / littleh to value
   with units kg` at the `with_units` call). In `"physical"` the same column
   is plain `solMass` and converts to `kg`.
+- Lengths of a kiloparsec or smaller (e.g. densities in `cm^-3`, entropies in
+  `cm2 keV`) and `ebh` (`solMass (km/s)^2`) are treated as **physical** unless
+  the file explicitly labels them comoving; they are not rescaled by the scale
+  factor in the physical convention. Velocities in `km/s` remain comoving.
+- A file whose base convention is not scalefree cannot switch to
+  `"scalefree"` (`ValueError`).
+- **Logarithmic columns** (`dex(...)`, `mag(AB)`) keep their logarithmic unit
+  under convention changes, including `dex(solMass / littleh)` out of
+  scalefree. Converting a distance logarithm between comoving and physical
+  also applies the scale factor. Arithmetic such as `g - r` on `mag(AB)`
+  columns gives a magnitude color.
+- For plain-float log values (e.g. log10 stellar mass, log10 sSFR), use
+  `with_units("unitless")` and treat the values as log10 numbers. See
+  [statistics](../analysis/statistics.md) for the histogram-edge caveat.
 
 ## Type-specific behavior
 | Type | Notes |
@@ -62,8 +76,10 @@ table = ds_lyr.get_data()  # columns now in requested units
 ```
 
 ## Pitfalls
-- Derived columns created with `oc.col` are unit-aware and transform correctly;
-  columns added as raw arrays/`Quantity` or via `evaluate` do **not** change
-  under `with_units`.
+- Derived columns created with `oc.col` are unit-aware and transform correctly.
+  Columns added as raw arrays/`Quantity` are static. Columns added with
+  `evaluate` stay pinned to the convention (and explicit conversions) active
+  when `evaluate` was called; their Quantity outputs convert only towards
+  `"physical"`. See [evaluate](evaluate.md).
 - `HealpixMap.with_units(...)` always raises `NotImplementedError`.
 - A convention switch silently drops earlier per-column conversions.

@@ -43,7 +43,7 @@ call `get_data()`.
 mass = oc.col("fof_halo_mass")  # use real column names from ds.columns
 
 ds = (
-    ds.filter(mass > 1e14)  # combine masks with & | ~
+    ds.filter(mass > 1e14)  # combine masks with & |
     .select(
         "fof_halo_mass",
         "fof_halo_center_*",  # wildcards allowed

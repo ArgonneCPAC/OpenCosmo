@@ -5,6 +5,11 @@ Run the same analysis script on every rank, e.g. `mpiexec -n 2 python script.py`
 MPI support requires `mpi4py` and a working MPI runtime; parallel writes need
 MPI-enabled h5py. Reading does not require an MPI-enabled h5py build.
 
+`OPENCOSMO_DISABLE_MPI=1` makes each rank run independently with no MPI
+partitioning or collectives. Use it for single-rank-per-process runs and tests
+where every rank should see the whole dataset; do not mix it into a run that
+expects a real distributed partition.
+
 ```python
 from opencosmo.mpi import get_comm_world
 

@@ -41,7 +41,8 @@ requesting them merely to inspect the schema.
 m.get_data()  # healsparse format by default (needs healsparse):
 # dict[str, HealSparseMap], one per column
 m.get_data("healpix")  # dict[str, ndarray] of nested-order HEALPix
-# arrays (partial sky uses UNSEEN for uncovered pixels)
+# arrays; partial-sky arrays are masked outside the coverage and filled
+# with healpy.UNSEEN, not zero
 m.get_data("raw")  # (pixels, dict[str, ndarray]) tuple
 m.get_data(nside_out=64)  # downsampled to another nside
 ```
