@@ -1,1 +1,0 @@
-Computing the ``redshift`` column of a lightcone from comoving distance no longer requires scipy.

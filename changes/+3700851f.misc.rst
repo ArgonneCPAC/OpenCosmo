@@ -1,1 +1,0 @@
-The dependency on `rustworkx` has been removed by implementing core dependency solving algorithms manually.

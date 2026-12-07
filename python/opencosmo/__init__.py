@@ -11,7 +11,7 @@ from .io import open, write
 from .spatial import make_box, make_cone, make_skybox
 from .static import PowerSpectrum
 
-__version__ = "1.4.7"
+__version__ = "1.5.0"
 
 __all__ = [
     "Dataset",
