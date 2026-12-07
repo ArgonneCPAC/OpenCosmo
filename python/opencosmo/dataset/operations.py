@@ -21,19 +21,23 @@ from opencosmo.dataset.graph import get_all_required_pairs
 from opencosmo.dataset.instantiate import instantiate_dataset
 from opencosmo.dataset.output import get_derived_column_names, make_dataset_schema
 from opencosmo.dataset.take import (
+    check_rows_in_range,
     get_end_take_index,
     get_random_take_index,
     get_range_take_index,
+    validate_take_rows,
 )
 from opencosmo.index import (
+    combine,
     empty,
-    get_range,
     into_array,
     mask,
     project,
     reindex_column,
     single_chunk,
 )
+from opencosmo.instrument import instrument_call, record_call
+from opencosmo.instrument import serializers as iss
 from opencosmo.mpi import gather_index, get_comm_world
 from opencosmo.plugins.contexts import (
     DatasetInstantiateCtx,
@@ -45,13 +49,16 @@ from opencosmo.plugins.hook import fold
 from opencosmo.spatial import check
 from opencosmo.units.convention import UnitConvention
 from opencosmo.units.converters import get_scale_factor
+from opencosmo.units.get import UnitApplicator
 from opencosmo.uuid import get_string_uuid
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Mapping
     from typing import Literal
+    from uuid import UUID
 
     from opencosmo.column.column import (
+        Column,
         ColumnMask,
         CompoundColumnMask,
         ConstructedColumn,
@@ -60,6 +67,7 @@ if TYPE_CHECKING:
     from opencosmo.dataset.state import DatasetState
     from opencosmo.index import DataIndex
     from opencosmo.io.schema import Schema
+    from opencosmo.units.handler import UnitContext
 
 
 def get_data(
@@ -67,20 +75,15 @@ def get_data(
     format: str,
     unpack: bool = False,
     wrap_single: bool = False,
+    ignore_sort: bool = False,
     **kwargs,
 ):
     verify_format(format)
-
-    if state.convention.value == "physical":
-        scale_factor = get_scale_factor(
-            state, state.header.cosmology, state.header.file.redshift
-        )
-        unit_kwargs = {"scale_factor": scale_factor}
-    else:
-        unit_kwargs = {}
+    unit_kwargs = __unit_kwargs(state)
 
     data = __get_data(
         state,
+        ignore_sort=ignore_sort,
         unit_kwargs=unit_kwargs,
         **kwargs,
     )  # dict
@@ -95,8 +98,11 @@ def get_data(
     return convert_data(data, format, wrap_single=wrap_single)
 
 
+@instrument_call(iss.serialize_filter)
 def filter(
-    state: DatasetState, *masks: ColumnMask | CompoundColumnMask, mode: str = "global"
+    state: DatasetState,
+    *masks: ColumnMask | CompoundColumnMask,
+    mode: Literal["local", "global"] = "global",
 ):
     reducer = default_reducer(mode)
     masks = tuple(m.with_reducer(reducer) for m in masks)
@@ -111,14 +117,14 @@ def filter(
     for m in masks:
         bool_mask &= m.apply(data)
 
-    new_state = __take_rows(state, np.where(bool_mask)[0])
-    return new_state
+    return take_rows(state, np.where(bool_mask)[0], log=False)
 
 
+@instrument_call(iss.serialize_select)
 def select(
     state: DatasetState,
     *columns: str | Iterable[str],
-    mode: str = "global",
+    mode: Literal["local", "global"] = "global",
     **derived_columns: ConstructedColumn | DerivedScalarValue,
 ):
     from opencosmo.column.column import Column, DerivedScalarValue
@@ -145,14 +151,14 @@ def select(
         )
 
     reducer = default_reducer(mode)
-    derived_columns = {
+    derived = {
         k: v.with_reducer(reducer) if isinstance(v, (Column, DerivedScalarValue)) else v
         for k, v in derived_columns.items()
     }
 
     new_state = state
     if derived_columns:
-        new_state = __with_new_columns(new_state, {}, False, **derived_columns)
+        new_state = __with_new_columns(new_state, derived, {}, False)
         all_columns.update(derived_columns.keys())
 
     if all_columns:
@@ -160,6 +166,7 @@ def select(
     return new_state
 
 
+@instrument_call(iss.serialize_drop)
 def drop(state: DatasetState, *columns: str | Iterable[str]):
     all_columns: set[str] = set()
     for col_group in columns:
@@ -169,6 +176,7 @@ def drop(state: DatasetState, *columns: str | Iterable[str]):
     return __select(state, all_columns, drop=True)
 
 
+@instrument_call(iss.serialize_sort_by)
 def sort_by(state: DatasetState, column: str | None, invert: bool) -> DatasetState:
     if column is None:
         sort_key = None
@@ -180,13 +188,29 @@ def sort_by(state: DatasetState, column: str | None, invert: bool) -> DatasetSta
     return dataclasses.replace(state, sort_key=sort_key)
 
 
+@instrument_call(iss.serialize_with_new_columns)
 def with_new_columns(
     state: DatasetState,
     descriptions: str | dict[str, str] | None = None,
     allow_overwrite: bool = False,
-    mode: str = "global",
-    **new_columns: ConstructedColumn | np.ndarray | u.Quantity,
-):
+    mode: Literal["local", "global"] = "global",
+    **new_columns: ConstructedColumn | Column | np.ndarray | u.Quantity,
+) -> DatasetState:
+    return add_new_columns(state, new_columns, descriptions, allow_overwrite, mode)
+
+
+def add_new_columns(
+    state: DatasetState,
+    new_columns: Mapping[str, ConstructedColumn | Column | np.ndarray | u.Quantity],
+    descriptions: str | dict[str, str] | None = None,
+    allow_overwrite: bool = False,
+    mode: Literal["local", "global"] = "global",
+) -> DatasetState:
+    """
+    Mapping form of :py:func:`with_new_columns`. Column names are data here, so
+    they cannot collide with the option parameters. It does not record a log
+    entry; the instrumented :py:func:`with_new_columns` does.
+    """
     from opencosmo.column.column import Column, DerivedScalarValue
     from opencosmo.column.reducer import default_reducer
 
@@ -203,7 +227,7 @@ def with_new_columns(
     }
     if isinstance(descriptions, str):
         descriptions = {key: descriptions for key in new_columns}
-    return __with_new_columns(state, descriptions, allow_overwrite, **new_columns)
+    return __with_new_columns(state, new_columns, descriptions, allow_overwrite)
 
 
 def evaluate(
@@ -215,6 +239,7 @@ def evaluate(
     batch_size: int = -1,
     allow_overwrite: bool = False,
     require_length: bool = True,
+    log: bool = True,
     **evaluate_kwargs,
 ):
     verify_format(format)
@@ -231,9 +256,20 @@ def evaluate(
     if not insert:
         output = visit_dataset(evaluated_column, state, batch_size)
         return output
-    return with_new_columns(
-        state, allow_overwrite=allow_overwrite, **{func.__name__: evaluated_column}
-    )
+    return insert_evaluated(state, evaluated_column, allow_overwrite, log=log)
+
+
+def insert_evaluated(
+    state: DatasetState,
+    column: EvaluatedColumn,
+    allow_overwrite: bool = False,
+    log: bool = True,
+) -> DatasetState:
+    """Insert a lazily evaluated column, recording the evaluation if ``log``."""
+    new_state = __with_new_columns(state, {column.name: column}, {}, allow_overwrite)
+    if not log:
+        return new_state
+    return record_call(state, new_state, iss.serialize_evaluate(column))
 
 
 def evaluate_to_dataset(
@@ -245,7 +281,9 @@ def evaluate_to_dataset(
     allow_overwrite: bool = False,
     **evaluate_kwargs,
 ) -> DatasetState:
-    baseline_state = with_units(state, state.unit_handler.base_convention.value, {})
+    baseline_state = with_units(
+        state, state.unit_handler.base_convention.value, {}, log=False
+    )
     result: dict[str, np.ndarray | u.Quantity] = evaluate(
         baseline_state,
         func,
@@ -279,9 +317,11 @@ def evaluate_to_dataset(
         evaluated,
         state.unit_handler.current_convention.value,
         state.unit_handler.blanket_conversions,
+        log=False,
     )
 
 
+@instrument_call(iss.serialize_take_range)
 def take_range(
     state: DatasetState,
     start: int,
@@ -294,19 +334,48 @@ def take_range(
         raise ValueError("end must be greater than start.")
 
     take_index = get_range_take_index(state, state.sort_key, start, end - start, mode)
-    return __take_rows(state, take_index)
+    return take_rows(state, take_index, log=False)
 
 
-def take_rows(state: DatasetState, rows: DataIndex) -> DatasetState:
-    row_range = get_range(rows)
-    if row_range[0] < 0 or row_range[1] > len(state):
-        raise ValueError(
-            "Row indices must be between 0 and the length of this dataset - 1!"
-        )
+@instrument_call(iss.serialize_take_rows, drop="bypass_sort")
+def take_rows(
+    state: DatasetState, rows: DataIndex, bypass_sort: bool = False
+) -> DatasetState:
+    """
+    Take ``rows`` of ``state`` and fire the ``IndexUpdate`` hooks on them. By
+    default ``rows`` are positions in sorted order; with ``bypass_sort`` they are
+    positions in the handler's (physical) order.
 
-    return __take_rows(state, rows)
+    ``rows`` selects a subset: they may be given in any order but must not repeat,
+    and the result keeps the dataset's own row order. Use ``reorder`` to permute
+    or repeat rows.
+    """
+    rows = validate_take_rows(rows, len(state))
+    if len(state) == 0:
+        return state
+    rows = fold(HookPoint.IndexUpdate, IndexUpdateCtx(state, rows, bypass_sort)).index
+    return __take_rows(state, rows, bypass_sort)
 
 
+def reorder(state: DatasetState, rows: DataIndex) -> DatasetState:
+    """
+    Rows of ``state`` at positions ``rows`` (in sorted order), in the order given
+    and with repeats kept. ``IndexUpdate`` hooks do not fire, so the result stays
+    aligned with whatever produced ``rows``. A sort cannot hold an arbitrary
+    order, so it is dropped. Internal only; the public ``take_rows`` selects
+    subsets.
+    """
+    check_rows_in_range(rows, len(state))
+    if len(state) == 0:
+        return state
+    if (sorted_idx := get_sorted_index(state)) is not None:
+        rows = sorted_idx[into_array(rows)]
+    return __take_rows(
+        dataclasses.replace(state, sort_key=None), rows, bypass_sort=True
+    )
+
+
+@instrument_call(iss.serialize_take)
 def take(
     state: DatasetState,
     n: int,
@@ -329,14 +398,7 @@ def rows(
     state: DatasetState,
     include_units: bool = True,
 ):
-    if state.convention.value == "physical":
-        scale_factor = get_scale_factor(
-            state, state.header.cosmology, state.header.file.redshift
-        )
-        unit_kwargs = {"scale_factor": scale_factor}
-    else:
-        unit_kwargs = {}
-
+    unit_kwargs = __unit_kwargs(state)
     for row in __iter_rows(state, unit_kwargs):
         output_data = row
         if not isinstance(output_data, dict):
@@ -350,7 +412,22 @@ def rows(
         yield output_data
 
 
-def bound(state: DatasetState, region, select_by):
+@instrument_call(iss.serialize_bound, drop="snap")
+def bound(state: DatasetState, region, select_by, snap: bool = False):
+    """
+    Restrict a dataset to a region, in the current unit convention.
+
+    By default, particles or objects in cells on the region boundary are checked
+    individually, so the result is exact. This is what the public
+    :py:meth:`opencosmo.Dataset.bound` does, and it has no ``snap`` argument.
+
+    With ``snap=True``, which only :py:meth:`opencosmo.ParticleCollection.bound`
+    uses internally, the whole contained and intersecting cells are selected and
+    boundary coordinates are never read. Particles outside the region can be
+    returned, and compact chunked selections are kept where possible. The state
+    records the requested region, so a later bound is compared with it and
+    not with the cells that were selected.
+    """
     if state.spatial_index is None:
         raise AttributeError(
             "Your dataset does not contain a spatial index, "
@@ -363,7 +440,7 @@ def bound(state: DatasetState, region, select_by):
         )
 
         check_region = region.regularize(
-            state.unit_handler,  # type: ignore[arg-type]
+            state.unit_handler,
             columns,
             state.convention,
             {
@@ -378,7 +455,7 @@ def bound(state: DatasetState, region, select_by):
     if state.region is None:
         raise RuntimeError("A spatially indexed dataset must have a region")
     if not state.region.intersects(check_region):
-        return __take_rows(state, empty())
+        return __take_rows(state, empty(), bypass_sort=True)
 
     if not state.region.contains(check_region):
         warn(
@@ -389,12 +466,23 @@ def bound(state: DatasetState, region, select_by):
     contained_index: DataIndex
     intersects_index: DataIndex
     contained_index, intersects_index = state.spatial_index.query(check_region)
-    contained_index = project(state.raw_index, contained_index)
-    intersects_index = project(state.raw_index, intersects_index)
+    if snap:
+        new_index = combine(contained_index, intersects_index)
+        new_index = project(state.physical_index, new_index)
+        new_state = take_rows(state, new_index, bypass_sort=True, log=False)
+        return dataclasses.replace(new_state, region=check_region)
 
-    check_state = __take_rows(state, intersects_index)
+    # Positions are physical (handler order), so the sort is bypassed throughout
+    # and cleared on check_state so the containment mask is in the same order.
+    # IndexUpdate hooks fire only on the final selection, so check_state has
+    # exactly the rows of intersects_index.
+    contained_index = project(state.physical_index, contained_index)
+    intersects_index = project(state.physical_index, intersects_index)
+    check_state = dataclasses.replace(
+        __take_rows(state, intersects_index, bypass_sort=True), sort_key=None
+    )
     if not state.header.file.is_lightcone:
-        check_state = with_units(check_state, "scalefree", {})
+        check_state = with_units(check_state, "scalefree", {}, log=False)
 
     if len(check_state) > 0:
         index_mask = check.check_containment(
@@ -408,15 +496,16 @@ def bound(state: DatasetState, region, select_by):
         np.concatenate([into_array(contained_index), into_array(new_intersects_index)])
     )
 
-    new_state = __take_rows(state, new_index)
+    new_state = take_rows(state, new_index, bypass_sort=True, log=False)
     return dataclasses.replace(new_state, region=check_region)
 
 
+@instrument_call(iss.serialize_with_units)
 def with_units(
     state: DatasetState,
     convention: str | None,
-    conversions: dict[u.Unit, u.Unit],
-    **columns: u.Unit,
+    conversions: dict[u.UnitBase, u.UnitBase],
+    **columns: u.UnitBase,
 ) -> DatasetState:
     if convention is None:
         convention_ = state.unit_handler.current_convention
@@ -453,7 +542,7 @@ def __sort_data(
     if sort_by is None:
         return data
     sort_column = data[sort_by[0]]
-    order = np.argsort(sort_column)
+    order = np.argsort(sort_column, kind="stable")
     if sort_by[1]:
         order = order[::-1]
 
@@ -471,14 +560,16 @@ def __get_data(
     if unit_kwargs is None:
         unit_kwargs = {}
     state = fold(HookPoint.DatasetInstantiate, DatasetInstantiateCtx(state)).state
+    sort_by = None if (ignore_sort or state.sort_key is None) else state.sort_key[0]
     data = instantiate_dataset(
-        list(state.producers.values()),
+        state.producers,
         state.column_map,
         state.raw_data_handler,
         state.cache,
         state.unit_handler,
         unit_kwargs,
-        None if (ignore_sort or state.sort_key is None) else state.sort_key[0],
+        sort_by,
+        __evaluate_pinned_columns(state, sort_by, unit_kwargs),
     )
     if missing := set(state.columns).difference(data):
         raise RuntimeError(
@@ -492,6 +583,124 @@ def __get_data(
     if state.sort_key is not None and not new_order:
         new_order = [state.sort_key[0]]
     return {name: data[name] for name in new_order}
+
+
+def __unit_kwargs(state: DatasetState) -> dict:
+    if state.convention != UnitConvention.PHYSICAL:
+        return {}
+    scale_factor = get_scale_factor(
+        state, state.header.cosmology, state.header.file.redshift
+    )
+    return {"scale_factor": scale_factor}
+
+
+def __evaluate_pinned_columns(
+    state: DatasetState, sort_by: str | None, unit_kwargs: dict
+) -> dict[UUID, dict[str, np.ndarray]]:
+    """
+    Evaluate the required evaluated columns that are pinned to a unit context other
+    than the current one, and convert their outputs to the current convention.
+    """
+    current_context = state.unit_handler.context
+    current = current_context.convention
+    working_columns = dict(state.column_map)
+    if sort_by is not None and sort_by not in working_columns:
+        sort_uuid = next(
+            (
+                uuid
+                for uuid, producer in state.producers.items()
+                if sort_by in producer.produces
+            ),
+            None,
+        )
+        if sort_uuid is not None:
+            working_columns[sort_by] = sort_uuid
+    pinned: dict[UnitContext, list[EvaluatedColumn]] = defaultdict(list)
+    for uuid in sorted(
+        {uuid for uuid, _ in get_all_required_pairs(state.producers, working_columns)}
+    ):
+        producer = state.producers[uuid]
+        if (
+            not isinstance(producer, EvaluatedColumn)
+            or producer.unit_context is None
+            or producer.unit_context == current_context
+        ):
+            continue
+        pairs = {(uuid, name) for name in producer.produces}
+        cached = state.cache.get_data(pairs).get(uuid, {})
+        if set(cached) != producer.produces:
+            pinned[producer.unit_context].append(producer)
+
+    output: dict[UUID, dict[str, np.ndarray]] = {}
+    for context in sorted(pinned, key=__context_sort_key):
+        base_state = __in_unit_context(state, context)
+        evaluation_kwargs = __unit_kwargs(base_state)
+        for batch in __batch_by_name(pinned[context]):
+            batch_state = dataclasses.replace(
+                base_state,
+                column_map={
+                    name: producer.uuid
+                    for producer in batch
+                    for name in producer.produces
+                    if producer.uuid is not None
+                },
+            )
+            data = __get_data(
+                batch_state, ignore_sort=True, unit_kwargs=evaluation_kwargs
+            )
+            for producer in batch:
+                assert producer.uuid is not None
+                units = producer.get_units({})
+                output[producer.uuid] = {
+                    name: UnitApplicator.pinned(
+                        units.get(name),
+                        context.convention,
+                        state.header.cosmology,
+                        producer.is_comoving,
+                    ).convert_from_base(data[name], current, unit_kwargs)
+                    for name in producer.produces
+                }
+    return output
+
+
+def __context_sort_key(context: UnitContext) -> tuple[str, str, str]:
+    return (
+        context.convention.value,
+        str(context.conversions),
+        str(context.column_conversions),
+    )
+
+
+def __in_unit_context(state: DatasetState, context: UnitContext) -> DatasetState:
+    # Every cached derived or raw value was produced in the current context.
+    derived_names: set[str] = reduce(
+        lambda names, column: names.union(
+            column.produces if not isinstance(column, RawColumn) else set()
+        ),
+        state.producers.values(),
+        set[str](),
+    )
+    return dataclasses.replace(
+        state,
+        unit_handler=state.unit_handler.with_context(context),
+        cache=state.cache.drop(derived_names.union(state.raw_data_handler.columns)),
+        header=state.header.with_units(context.convention),
+        sort_key=None,
+    )
+
+
+def __batch_by_name(producers: list[EvaluatedColumn]) -> list[list[EvaluatedColumn]]:
+    # A replaced column can share an output name with the column that replaced it.
+    batches: list[tuple[set[str], list[EvaluatedColumn]]] = []
+    for producer in producers:
+        for names, batch in batches:
+            if not names.intersection(producer.produces):
+                names.update(producer.produces)
+                batch.append(producer)
+                break
+        else:
+            batches.append((set(producer.produces), [producer]))
+    return [batch for _, batch in batches]
 
 
 def __iter_rows(state: DatasetState, unit_kwargs: dict | None = None):
@@ -530,7 +739,30 @@ def __iter_rows(state: DatasetState, unit_kwargs: dict | None = None):
         pass
 
 
-def make_schema(state: DatasetState, path: str) -> Schema:
+def get_canonical_order(state: DatasetState) -> np.ndarray | None:
+    """
+    Permutation taking the handler's rows into ascending raw-row order, or
+    ``None`` when they are already in that order.
+    """
+    index = state.raw_data_handler.index
+    if not isinstance(index, np.ndarray) or np.all(index[:-1] <= index[1:]):
+        return None
+    return np.argsort(index, kind="stable")
+
+
+def make_schema(state: DatasetState, path: str, canonical: bool = True) -> Schema:
+    """
+    Schema for writing this dataset. Rows are written in ascending raw-row order
+    unless ``canonical`` is False, in which case they keep the handler's order.
+    """
+    if canonical and (order := get_canonical_order(state)) is not None:
+        # A pure row permutation, so index-update hooks do not apply. Reordering
+        # before the schema is built lets HDF5 read plans see the final index.
+        state = dataclasses.replace(
+            state,
+            raw_data_handler=state.raw_data_handler.take(order),
+            cache=state.cache.take(order),
+        )
     producers = list(state.producers.values())
     derived_names = get_derived_column_names(producers, set(state.column_map))
     if derived_names:
@@ -545,7 +777,7 @@ def make_schema(state: DatasetState, path: str) -> Schema:
     column_map = copy(state.column_map)
     if state.sort_key is not None and state.sort_key[2]:
         column_map.pop(state.sort_key[0])
-    return make_dataset_schema(
+    schema = make_dataset_schema(
         producers,
         state.raw_data_handler,
         state.cache,
@@ -554,36 +786,42 @@ def make_schema(state: DatasetState, path: str) -> Schema:
         state.spatial_index,
         state.region,
         state.raw_index,
+        state.log,
         derived_data,
-        get_string_uuid(path),
+        written_uuid(path),
+        state.unit_handler.comoving_flags,
         path.split("/")[-1],
     )
+    return schema
+
+
+def written_uuid(path: str) -> UUID:
+    """The UUID of a dataset written at ``path``."""
+    return get_string_uuid(path)
 
 
 def __with_new_columns(
     state: DatasetState,
+    new_columns: Mapping[
+        str,
+        Column | ConstructedColumn | DerivedScalarValue | np.ndarray | u.Quantity,
+    ],
     descriptions: dict[str, str] | None = None,
     allow_overwrite: bool = False,
-    **new_columns: ConstructedColumn | np.ndarray | u.Quantity,
 ) -> DatasetState:
     if descriptions is None:
         descriptions = {}
-    new_producers, column_map, unit_handler = add_columns(
-        list(state.producers.values()),
+    producers, column_map, unit_handler = add_columns(
+        state.producers,
         state.unit_handler,
         state.cache,
         state.column_map,
-        set(state.producers),
         get_sorted_index(state),
         descriptions,
         new_columns,
         len(state),
         allow_overwrite=allow_overwrite,
     )
-    producers = {}
-    for producer in new_producers:
-        assert producer.uuid is not None
-        producers[producer.uuid] = producer
     return dataclasses.replace(
         state, producers=producers, column_map=column_map, unit_handler=unit_handler
     )
@@ -632,15 +870,20 @@ def get_sorted_index(state: DatasetState) -> np.ndarray | None:
     column = __get_data(__select(state, {state.sort_key[0]}), ignore_sort=True)[
         state.sort_key[0]
     ]
-    sorted_idx = np.argsort(column)
+    sorted_idx = np.argsort(column, kind="stable")
     return sorted_idx[::-1] if state.sort_key[1] else sorted_idx
 
 
-def __take_rows(state: DatasetState, rows: DataIndex) -> DatasetState:
+def __take_rows(
+    state: DatasetState, rows: DataIndex, bypass_sort: bool = False
+) -> DatasetState:
+    """
+    Apply ``rows`` to the handler and cache without firing ``IndexUpdate`` hooks.
+    See ``take_rows`` for ``bypass_sort``.
+    """
     if len(state) == 0:
         return state
-    rows = fold(HookPoint.IndexUpdate, IndexUpdateCtx(state, rows)).index
-    if (sorted_idx := get_sorted_index(state)) is not None:
+    if not bypass_sort and (sorted_idx := get_sorted_index(state)) is not None:
         rows = np.sort(sorted_idx[into_array(rows)])
     return dataclasses.replace(
         state,
@@ -652,8 +895,8 @@ def __take_rows(state: DatasetState, rows: DataIndex) -> DatasetState:
 def __with_units(
     state: DatasetState,
     convention: UnitConvention,
-    conversions: dict[u.Unit, u.Unit],
-    columns: dict[str, u.Unit],
+    conversions: dict[u.UnitBase, u.UnitBase],
+    columns: dict[str, u.UnitBase],
     cosmology,
     redshift,
 ) -> DatasetState:
@@ -680,7 +923,7 @@ def __with_units(
 
 
 def redistribute(state: DatasetState, rows: DataIndex) -> DatasetState:
-    required = get_all_required_pairs(list(state.producers.values()), state.column_map)
+    required = get_all_required_pairs(state.producers, state.column_map)
     cached_columns: defaultdict = defaultdict(list)
     for uuid, name in required:
         producer = state.producers[uuid]

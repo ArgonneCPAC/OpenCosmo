@@ -6,6 +6,7 @@ import logging
 import os
 import sqlite3
 import sys
+import uuid as uuidlib
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -14,15 +15,16 @@ from typing import TYPE_CHECKING
 import click
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Generator, Iterable
 
     from opencosmo.io.discover import FileLayout
 
+from opencosmo import mpi
 from opencosmo.uuid import get_string_uuid
 
 logger = logging.getLogger(__name__)
 
-LAYOUT_VERSION = 1
+LAYOUT_VERSION = 2
 CACHE_DISABLED = os.environ.get("OPENCOSMO_DISABLE_CACHE", "") not in ("", "0")
 SHARED_CACHE_DIRNAME = ".opencosmo"
 
@@ -44,7 +46,7 @@ def __user_cache_dir() -> Path:
 @contextlib.contextmanager
 def _sqlite_connection(
     cache_db_path: Path, *, readonly: bool
-) -> Iterator[sqlite3.Connection | None]:
+) -> Generator[sqlite3.Connection | None]:
     try:
         if readonly:
             if not cache_db_path.exists():
@@ -90,14 +92,14 @@ def _sqlite_connection(
 
 
 @contextlib.contextmanager
-def open_cache_db_for_read(cache_dir: Path) -> Iterator[sqlite3.Connection | None]:
+def open_cache_db_for_read(cache_dir: Path) -> Generator[sqlite3.Connection | None]:
     cache_path = cache_dir / "files.db"
     with _sqlite_connection(cache_path, readonly=True) as conn:
         yield conn
 
 
 @contextlib.contextmanager
-def open_cache_db_for_write(cache_dir: Path) -> Iterator[sqlite3.Connection | None]:
+def open_cache_db_for_write(cache_dir: Path) -> Generator[sqlite3.Connection | None]:
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / "files.db"
     with _sqlite_connection(cache_path, readonly=False) as conn:
@@ -198,8 +200,17 @@ def sort_files_by_cache_dir(file_paths: Iterable[Path]) -> dict[Path, list[Path]
     return dict(files_by_cache_dir)
 
 
-def cache_layouts(layouts: list[FileLayout]) -> None:
+def should_write_cache() -> bool:
     if CACHE_DISABLED:
+        return False
+    if mpi.MPI_DISABLED:
+        # Every rank discovers every file, so only one should write.
+        return mpi.get_launcher_rank() in (None, 0)
+    return True
+
+
+def cache_layouts(layouts: list[FileLayout]) -> None:
+    if not should_write_cache():
         return
 
     layouts_by_path = {layout.path: layout for layout in layouts}
@@ -242,7 +253,8 @@ def write_layouts(
 
         blob = discover.encode_file_layout_blob(layout)
         final_blob_path = cache_dir / f"{uuid}.json"
-        tmp_blob_path = cache_dir / f"{uuid}.json.tmp.{os.getpid()}"
+        # Random suffix: pids are not unique across nodes on a shared filesystem.
+        tmp_blob_path = cache_dir / f"{uuid}.json.tmp.{uuidlib.uuid4().hex}"
         with open(tmp_blob_path, "w", encoding="utf-8") as f:
             json.dump(blob, f)
         os.replace(tmp_blob_path, final_blob_path)
@@ -450,7 +462,7 @@ def read_layouts_from_cache(
             if current_mtime != float(str(entry["mtime"])):
                 continue
 
-            layout = read_blob(cache_dir, key)
+            layout = read_blob(cache_dir, key, path)
             if layout is None:
                 continue
             # Output layout may be relative
@@ -462,7 +474,9 @@ def read_layouts_from_cache(
     return output
 
 
-def read_blob(cache_dir: Path, key: str) -> FileLayout | None:
+def read_blob(
+    cache_dir: Path, key: str, source_path: Path | None = None
+) -> FileLayout | None:
     blob_uuid = get_string_uuid(key)
     blob_path = cache_dir / f"{blob_uuid}.json"
     if not blob_path.exists():
@@ -473,7 +487,7 @@ def read_blob(cache_dir: Path, key: str) -> FileLayout | None:
 
         blob_bytes = blob_path.read_bytes()
         blob = json.loads(blob_bytes)
-        return discover.decode_file_layout_blob(blob)
+        return discover.decode_file_layout_blob(blob, source_path)
     except Exception:
         logger.debug("blob read failed", exc_info=True)
         return None

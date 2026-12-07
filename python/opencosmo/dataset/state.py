@@ -14,7 +14,7 @@ from opencosmo.handler.memory import InMemoryHandler
 from opencosmo.index import from_size
 from opencosmo.units import UnitConvention
 from opencosmo.units.handler import (
-    make_unit_handler_from_unit_strings,
+    make_unit_handler_from_unit_specs,
     make_unit_handler_from_units,
 )
 from opencosmo.uuid import (
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from opencosmo.handler.protocols import DataCache, DataHandler
     from opencosmo.header import OpenCosmoHeader
     from opencosmo.index import DataIndex
+    from opencosmo.instrument.messages import LogEntry
     from opencosmo.io.iopen import DatasetTarget
     from opencosmo.spatial.protocols import Region, SpatialIndex
     from opencosmo.units.handler import UnitHandler
@@ -48,7 +49,7 @@ class DatasetState:
     """
 
     uuid: UUID
-    producers: dict[UUID, ConstructedColumn]
+    producers: dict[UUID, ConstructedColumn | RawColumn]
     raw_data_handler: DataHandler
     cache: DataCache
     unit_handler: UnitHandler
@@ -58,6 +59,7 @@ class DatasetState:
     column_map: dict[str, UUID]
     open_kwargs: dict[str, Any]
     sort_key: tuple[str, bool, bool] | None
+    log: list[LogEntry] | None
 
     def __post_init__(self):
         self.cache.register_column_group(id(self), self.column_map)
@@ -90,6 +92,11 @@ class DatasetState:
         return self.open_kwargs
 
     @property
+    def physical_index(self) -> DataIndex:
+        """Raw rows in the handler's order, ignoring any sort."""
+        return self.raw_data_handler.index
+
+    @property
     def raw_index(self):
         from opencosmo.dataset.operations import get_sorted_index
         from opencosmo.index.mask import into_array
@@ -111,7 +118,7 @@ class DatasetState:
     def __len__(state: DatasetState) -> int:
         if isinstance(state.raw_data_handler, EmptyHandler):
             return len(state.cache)
-        return len(state.raw_data_handler)  # type: ignore[arg-type]
+        return len(state.raw_data_handler)
 
 
 # ---------------------------------------------------------------------------
@@ -134,7 +141,7 @@ def state_from_target(
         target.load_conditions,
         descriptions=target.column_descriptions,
     )
-    unit_handler = make_unit_handler_from_unit_strings(
+    unit_handler = make_unit_handler_from_unit_specs(
         target.column_units, target.header, unit_convention
     )
     descriptions = target.column_descriptions
@@ -150,7 +157,9 @@ def state_from_target(
         for cname, uuid in uuids.items()
     ]
     column_map = {p.name: p.uuid for p in raw_producers}
-    producers: dict[UUID, ConstructedColumn] = {p.uuid: p for p in raw_producers}
+    producers: dict[UUID, ConstructedColumn | RawColumn] = {
+        p.uuid: p for p in raw_producers
+    }
     cache = ColumnCache.empty()
     return DatasetState(
         uuid=target.uuid,
@@ -164,6 +173,7 @@ def state_from_target(
         column_map=column_map,
         open_kwargs=open_kwargs,
         sort_key=None,
+        log=[],
     )
 
 
@@ -187,14 +197,16 @@ def state_in_memory(
         for cname in all_columns
     ]
     column_map = {p.name: p.uuid for p in raw_producers}
-    producers: dict[UUID, ConstructedColumn] = {p.uuid: p for p in raw_producers}
+    producers: dict[UUID, ConstructedColumn | RawColumn] = {
+        p.uuid: p for p in raw_producers
+    }
 
     cache = ColumnCache.empty()
     if all_columns:
         uuid_data = {p.uuid: {p.name: all_columns[p.name]} for p in raw_producers}
         cache.add_data(uuid_data, descriptions)
 
-    units: dict[str, u.Unit] = {}
+    units: dict[str, u.UnitBase | None] = {}
     for name, column in all_columns.items():
         units[name] = None
         if isinstance(column, u.Quantity):
@@ -214,6 +226,7 @@ def state_in_memory(
         column_map=column_map,
         open_kwargs=open_kwargs,
         sort_key=None,
+        log=[],
     )
 
 
@@ -239,7 +252,7 @@ def state_from_evaluated_data(
         raw_producers.append(producer)
         all_known_uuids.add(producer.uuid)
     column_map = {producer.name: producer.uuid for producer in raw_producers}
-    producers: dict[UUID, ConstructedColumn] = {
+    producers: dict[UUID, ConstructedColumn | RawColumn] = {
         producer.uuid: producer for producer in raw_producers
     }
     units = {
@@ -268,6 +281,7 @@ def state_from_evaluated_data(
         column_map=column_map,
         open_kwargs={},
         sort_key=None,
+        log=[],
     )
 
 

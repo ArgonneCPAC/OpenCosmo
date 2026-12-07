@@ -11,8 +11,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from uuid import UUID
 
-    from opencosmo.index import SimpleIndex
-    from opencosmo.mpi import MPI
+    from mpi4py import MPI
 
 
 class FileEntry(Enum):
@@ -20,9 +19,11 @@ class FileEntry(Enum):
     MULTI_DATASET = "multi_dataset"
     STRUCTURE_COLLECTION = "structure_collection"
     SIMULATION_COLLECTION = "simulation_collection"
+    PARTICLE_COLLECTION = "particle_collection"
     LIGHTCONE = "lightcone"
     LIGHCONE_MAP = "lightcone_map"
     HEALPIX_MAP = "healpix_map"
+    POWER_SPECTRUM = "power_spectrum"
     COLUMNS = "columns"
     METADATA = "metadata"
     EMPTY = "empty"
@@ -62,21 +63,6 @@ def get_dataset_schema_index(schema: Schema):
             raise ValueError("Inconsistent indices found!")
 
     return index
-
-
-def reorder_dataset_schema(schema: Schema, index: SimpleIndex):
-    assert "data" in schema.children
-    data_columns = schema.children["data"].columns
-    assert len(data_columns) > 0
-
-    new_columns = {}
-    for name, column in data_columns.items():
-        new_column = column.reorder(index)
-        new_columns[name] = new_column
-
-    new_data_schema = schema.children["data"]._replace(columns=new_columns)
-
-    return schema._replace(children=schema.children | {"data": new_data_schema})
 
 
 def empty_schema(name: str, type_: FileEntry) -> Schema:

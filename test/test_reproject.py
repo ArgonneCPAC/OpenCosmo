@@ -90,7 +90,7 @@ def test_lightcone_cutouts_require_companion_map(test_data):
     )
 
     with pytest.raises(ValueError, match="No map was opened with this lightcone"):
-        next(lightcone.cutouts(size=1.0))
+        next(lightcone.cutouts(angular_size=1.0))
 
 
 def test_lightcone_cutouts_require_coordinate_columns(test_data):
@@ -101,4 +101,4 @@ def test_lightcone_cutouts_require_coordinate_columns(test_data):
     ).drop("dec")
 
     with pytest.raises(ValueError, match="require ra and dec columns; missing: dec"):
-        next(lightcone.cutouts(size=1.0))
+        next(lightcone.cutouts(angular_size=1.0))

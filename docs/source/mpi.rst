@@ -51,6 +51,20 @@ This also works for lightcone **structure collections**, where each redshift ste
 
 If there are fewer steps than ranks, the surplus ranks hold a full-schema, zero-length dataset (or structure collection) — every column, unit, and redshift range is still available on those ranks, so :code:`select`, :code:`filter`, and scalar reductions behave identically everywhere. Nested (Diffsky step-then-type) lightcones are not redshift-split in the current release; passing :code:`mpi_mode="redshift"` for them silently falls back to spatial distribution. Without an MPI communicator the argument is a no-op.
 
+Disabling MPI
+-------------
+Sometimes you want to launch many ranks that each work on the complete dataset independently, for example to run an embarrassingly-parallel parameter sweep. Set the :code:`OPENCOSMO_DISABLE_MPI` environment variable before starting your job:
+
+.. code-block:: bash
+
+   OPENCOSMO_DISABLE_MPI=1 mpiexec -n 16 python my_script.py
+
+With MPI disabled, every rank opens the full dataset or collection and behaves exactly as though it were the only rank: nothing is chunked, reductions are local, and no rank waits on another. :py:meth:`has_mpi <opencosmo.mpi.has_mpi>` returns :code:`False`. The variable is read once, when :code:`opencosmo` is imported, so it cannot be changed partway through a script.
+
+Because ranks do not coordinate, :py:meth:`oc.write <opencosmo.write>` writes each rank's data independently. Make sure each rank writes to a different path.
+
+The on-disk file layout cache is only written by rank 0 (as reported by the job launcher) in this mode; other ranks read whatever is already cached.
+
 Combining Results Across Processes with :code:`reduce` and `gather`:
 --------------------------------------------------------------------
 

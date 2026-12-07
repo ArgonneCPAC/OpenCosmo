@@ -7,7 +7,7 @@ import numpy as np
 from opencosmo.dataset.graph import evaluate_producers
 
 if TYPE_CHECKING:
-    from astropy.table import Table  # type: ignore
+    from astropy.table import Table
 
     from opencosmo.collection.lightcone.scope import LightconeScope
 
@@ -37,7 +37,7 @@ def evaluate_scope(
         return vstacked, None
 
     produced = evaluate_producers(
-        list(scope.producers),
+        scope.producers,
         {name: vstacked[name] for name in vstacked.colnames},
     )
 

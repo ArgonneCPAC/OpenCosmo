@@ -1,4 +1,3 @@
-# ruff: noqa: TC001
 from enum import Enum
 from typing import ClassVar
 
@@ -27,8 +26,10 @@ class DatasetType(Enum):
     halo_properties = "halo_properties"
     halo_profiles = "halo_profiles"
     halo_particles = "halo_particles"
+    snapshot_particles = "snapshot_particles"
     synthetic_galaxies = "synthetic_galaxies"
     healpix_map = "healpix_map"
+    power_spectrum = "power_spectrum"
 
 
 class FileParameters(BaseModel):
@@ -37,7 +38,7 @@ class FileParameters(BaseModel):
         "redshift": "redshift",
     }
 
-    model_config = ConfigDict(use_enum_values=True, frozen=True)
+    model_config = ConfigDict(use_enum_values=True, frozen=True, validate_default=True)
     origin: str = "HACC"
     data_type: DatasetType
     is_lightcone: bool

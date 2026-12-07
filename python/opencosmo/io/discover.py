@@ -12,27 +12,41 @@ import numpy as np
 from pydantic import ValidationError
 
 from opencosmo.dtypes import read_map_header
-from opencosmo.header import read_header
+from opencosmo.dtypes.file import DatasetType
+from opencosmo.header import read_header_undecorated
 from opencosmo.io.cache import cache_layouts, get_cached_layouts
+from opencosmo.spatial.models import HealpixRegionModel
+from opencosmo.units.spec import (
+    COMOVING_FLAG_ATTR,
+    UnitSpec,
+    unit_spec_from_dict,
+    unit_spec_to_dict,
+)
 from opencosmo.uuid import coerce_to_uuid, get_dataset_uuid
 
 logger = logging.getLogger(__name__)
+
+REGION_PIXELS_EXCLUDED_KEY = "region_pixels_excluded"
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
     from uuid import UUID
 
+    import numpy.typing as npt
+    from mpi4py import MPI
+
     from opencosmo.header import OpenCosmoHeader
-    from opencosmo.mpi import MPI
 
 
 @dataclass(frozen=True)
 class GroupLayout:
-    """Frozen layout of a single /data group within a file."""
+    """Frozen layout of a single /data group, or the /power_spectrum group of a power
+    spectrum file, within a file."""
 
     path: str
-    """In-file path of the group holding /data, e.g. "/" or "/scidac1" or "/halo_properties"."""
+    """In-file path of the group holding /data (or /power_spectrum), e.g. "/" or
+    "/scidac1" or "/halo_properties"."""
 
     header_path: str
     """In-file path of the group's governing header (nearest enclosing /header)."""
@@ -46,16 +60,16 @@ class GroupLayout:
     column_dtypes: tuple[str, ...]
     """str(dtype) for each column, same order as column_names."""
 
-    column_units: tuple[str | None, ...]
-    """``unit`` attribute of each column, index-aligned with column_names. None when
-    the attribute is absent."""
+    column_units: tuple[UnitSpec, ...]
+    """Unit metadata of each column, index-aligned with column_names."""
 
     column_descriptions: tuple[str | None, ...]
     """``description`` attribute of each column, index-aligned with column_names. None
     when the attribute is absent."""
 
     row_count: int
-    """Number of rows in the first column, or 0 if no /data group."""
+    """Number of rows in the first column, or 0 if no /data group. For a power
+    spectrum, the number of steps."""
 
     has_index: bool
     """Whether an /index group exists as a sibling of /data."""
@@ -220,6 +234,52 @@ def _iter_ancestors(group_path: str) -> Iterator[str]:
     while group_path != "/":
         group_path = group_path.rsplit("/", 1)[0] or "/"
         yield group_path
+
+
+def __is_power_spectrum_path(path: str) -> bool:
+    """Whether ``path`` is the group that holds the arrays of a power spectrum file.
+
+    ``/header/power_spectrum`` holds header attributes, not the arrays.
+    """
+    parts = path.split("/")
+    return parts[-1] == "power_spectrum" and "header" not in parts
+
+
+def __verify_power_spectrum_shape(
+    datasets: dict[str, h5py.Dataset], where: str
+) -> str | None:
+    """Check the shapes of the arrays in a /power_spectrum group.
+
+    The steps and redshifts share the step axis, the wavenumbers and mode counts
+    share the wavenumber axis, and every ``pk_`` array has shape (n_steps, n_k).
+    Returns an error message, or None if the group is well formed.
+    """
+    missing = [n for n in ("step", "redshift", "k", "n_modes") if n not in datasets]
+    if missing:
+        return f"{where} is missing the datasets {', '.join(missing)}"
+    shapes = {name: dataset.shape for name, dataset in datasets.items()}
+    n_steps = shapes["step"]
+    n_k = shapes["k"]
+    if len(n_steps) != 1 or len(n_k) != 1:
+        return f"{where}/step and {where}/k must be one-dimensional"
+    if n_steps[0] == 0 or n_k[0] == 0:
+        return f"{where} has no steps or no wavenumber bins"
+    if shapes["redshift"] != n_steps or shapes["n_modes"] != n_k:
+        return (
+            f"{where}/redshift must have the shape of {where}/step and "
+            f"{where}/n_modes the shape of {where}/k"
+        )
+    spectra = sorted(name for name in shapes if name.startswith("pk_"))
+    if not spectra:
+        return f"{where} has no pk_ datasets"
+    expected = n_steps + n_k
+    wrong = [name for name in spectra if shapes[name] != expected]
+    if wrong:
+        return (
+            f"{where}: {', '.join(wrong)} must have the shape (n_steps, n_k) = "
+            f"{expected}"
+        )
+    return None
 
 
 def _verify_map_array(array: h5py.Dataset | None, where: str) -> int:
@@ -470,7 +530,11 @@ def discover_file(path: Path) -> FileLayout:
 
             # Find all header and data groups.
             header_groups = sorted([k for k in file_map if k.endswith("header")])
-            data_groups = sorted([k for k in file_map if k.endswith("/data")])
+            data_groups = sorted(
+                k
+                for k in file_map
+                if k.endswith("/data") or __is_power_spectrum_path(k)
+            )
             map_groups = sorted([k for k in file_map if k.endswith("/map")])
 
             # Maps are parsed first: a mapping file has no header and no data, so
@@ -522,7 +586,7 @@ def discover_file(path: Path) -> FileLayout:
                 return FileLayout(path=path, groups=(), maps=maps)
 
             # Otherwise, process headers and data groups as usual.
-            read_header_local = read_header.__wrapped__  # type: ignore[attr-defined]
+            read_header_local = read_header_undecorated
             scope_to_header: dict[str, tuple[str, OpenCosmoHeader]] = {}
             for header_path in header_groups:
                 try:
@@ -538,7 +602,9 @@ def discover_file(path: Path) -> FileLayout:
             group_layouts = []
             for data_path in data_groups:
                 # The owning group is the parent of /data ("/scidac1/data" -> "/scidac1").
-                group_path = data_path.rsplit("/data", 1)[0] or "/"
+                # A power spectrum file holds its arrays in /power_spectrum instead.
+                is_power_spectrum = __is_power_spectrum_path(data_path)
+                group_path = data_path.rsplit("/", 1)[0] or "/"
 
                 # Governing header = nearest enclosing scope on this group's ancestry.
                 governing_scope = next(
@@ -552,28 +618,33 @@ def discover_file(path: Path) -> FileLayout:
                         error=f"No header governs data group {data_path}",
                     )
                 governing_header_path, header = scope_to_header[governing_scope]
+                data_type = str(header.file.data_type)
+                if is_power_spectrum != (data_type == DatasetType.power_spectrum.value):
+                    return FileLayout(
+                        path=path,
+                        groups=(),
+                        error=f"The data type {data_type} of the header "
+                        f"at {governing_header_path} does not match {data_path}",
+                    )
 
                 # Extract column metadata for this data group.
                 data_prefix = data_path if data_path.endswith("/") else data_path + "/"
-                columns_in_data = sorted(
-                    [
-                        k.split(data_prefix, 1)[1]
-                        for k in file_map
-                        if k.startswith(data_prefix)
-                        and isinstance(file_map[k], h5py.Dataset)
+                column_datasets: dict[str, h5py.Dataset] = {}
+                for k in sorted(file_map):
+                    item = file_map[k]
+                    if (
+                        k.startswith(data_prefix)
+                        and isinstance(item, h5py.Dataset)
                         and not k.endswith("/index")
                         and "header" not in k
-                    ]
-                )
+                    ):
+                        column_datasets[k.split(data_prefix, 1)[1]] = item
 
+                columns_in_data = sorted(column_datasets)
                 column_names = tuple(columns_in_data)
-                column_handles = [
-                    file_map[f"{data_path}/{col}"] for col in columns_in_data
-                ]
+                column_handles = [column_datasets[col] for col in columns_in_data]
                 column_dtypes = tuple(str(h.dtype) for h in column_handles)
-                column_units = tuple(
-                    _normalize_attr(h.attrs.get("unit")) for h in column_handles
-                )
+                column_units = tuple(__read_unit_spec(h) for h in column_handles)
                 column_descriptions = tuple(
                     _normalize_attr(h.attrs.get("description")) for h in column_handles
                 )
@@ -582,7 +653,12 @@ def discover_file(path: Path) -> FileLayout:
                 # single row index for the whole group. Shapes are already
                 # fetched by the walk above, so checking here is free.
                 row_count = 0
-                if column_handles:
+                if is_power_spectrum:
+                    error = __verify_power_spectrum_shape(column_datasets, data_path)
+                    if error is not None:
+                        return FileLayout(path=path, groups=(), error=error)
+                    row_count = column_datasets["step"].shape[0]
+                elif column_handles:
                     row_counts = {h.shape[0] for h in column_handles}
                     if len(row_counts) > 1:
                         return FileLayout(
@@ -709,6 +785,12 @@ def discover_all(
     return tuple(sorted(my_layouts, key=lambda fl: str(fl.path)))
 
 
+def __read_unit_spec(column: h5py.Dataset) -> UnitSpec:
+    unit = _normalize_attr(column.attrs.get("unit"))
+    flag = column.attrs.get(COMOVING_FLAG_ATTR)
+    return UnitSpec(unit=unit, is_comoving=None if flag is None else bool(flag))
+
+
 def group_data_type(group: GroupLayout) -> str:
     """Return the data_type from the group's header."""
     return str(group.header.file.data_type)
@@ -729,9 +811,19 @@ def is_healpix_map_group(group: GroupLayout) -> bool:
     return group_data_type(group) == "healpix_map"
 
 
+def is_power_spectrum_group(group: GroupLayout) -> bool:
+    """Return True if the group's data_type is power_spectrum."""
+    return group_data_type(group) == DatasetType.power_spectrum.value
+
+
 def is_particle_group(group: GroupLayout) -> bool:
     """Return True if the group's data_type contains 'particle'."""
     return "particle" in group_data_type(group)
+
+
+def is_snapshot_particle_group(group: GroupLayout) -> bool:
+    """Return True if the group is a particle type of a snapshot particle file."""
+    return group_data_type(group) == "snapshot_particles"
 
 
 def is_properties_group(group: GroupLayout) -> bool:
@@ -768,11 +860,17 @@ def encode_file_layout_blob(
     return blob
 
 
-def decode_file_layout_blob(blob: dict[str, Any]) -> FileLayout | None:
+def decode_file_layout_blob(
+    blob: dict[str, Any], source_path: Path | None = None
+) -> FileLayout | None:
     """Decode a SQLite blob dict back into :class:`FileLayout`.
 
     If ``sha256`` is present, it is validated against the canonical JSON encoding
     of the decoded blob fields (excluding ``sha256`` itself).
+
+    HEALPix region pixels are not stored in the blob. When a group is marked as
+    having excluded pixels they are read back from ``source_path`` (falling back
+    to the path recorded in the blob), and any failure to do so is a cache miss.
     """
 
     expected = blob.get("sha256")
@@ -791,25 +889,61 @@ def decode_file_layout_blob(blob: dict[str, Any]) -> FileLayout | None:
     try:
         path = Path(blob["path"])
         error = blob.get("error")
-        groups = tuple(group_from_dict(g) for g in blob.get("groups", []))
+        group_blobs = blob.get("groups", [])
+        pixels_by_header: dict[str, npt.NDArray[np.generic]] = {}
+        if any(g.get(REGION_PIXELS_EXCLUDED_KEY) for g in group_blobs):
+            pixels_by_header = __read_excluded_region_pixels(
+                source_path if source_path is not None else path, group_blobs
+            )
+        groups = tuple(group_from_dict(g, pixels_by_header) for g in group_blobs)
         maps = tuple(map_from_dict(m) for m in blob.get("maps", []))
 
         return FileLayout(path=path, groups=groups, error=error, maps=maps)
-    except KeyError:
+    except (KeyError, OSError, ValueError, TypeError):
         # A cached blob written before these fields were introduced is missing
-        # keys that group_from_dict now requires. Treat it as a cache miss
-        # rather than raising.
+        # keys that group_from_dict now requires, and region pixels may be
+        # unreadable from the source file. Treat both as a cache miss rather
+        # than raising.
         return None
 
 
+def __read_region_pixels(file: h5py.File, header_path: str) -> npt.NDArray[np.generic]:
+    """Read ``region_pixels`` from a header's file block.
+
+    Mirrors ``read_header_attributes``: attributes are read first and a dataset
+    of the same name takes precedence. Raises KeyError if neither exists.
+    """
+    group = file[header_path]["file"]
+    pixels = group.attrs.get("region_pixels")
+    dataset = group.get("region_pixels")
+    if isinstance(dataset, h5py.Dataset):
+        pixels = dataset[:]
+    if pixels is None:
+        raise KeyError(f"{header_path}/file has no region_pixels")
+    return np.asarray(pixels)
+
+
+def __read_excluded_region_pixels(
+    source_path: Path, group_blobs: list[dict[str, Any]]
+) -> dict[str, npt.NDArray[np.generic]]:
+    """Read the pixels once for each distinct header that excluded them."""
+    header_paths = sorted(
+        {g["header_path"] for g in group_blobs if g.get(REGION_PIXELS_EXCLUDED_KEY)}
+    )
+    with h5py.File(source_path, "r") as f:
+        return {hp: __read_region_pixels(f, hp) for hp in header_paths}
+
+
 def group_to_dict(group: GroupLayout) -> dict[str, Any]:
+    exclude_pixels = isinstance(group.header.file.region, HealpixRegionModel)
     return {
         "path": group.path,
         "header_path": group.header_path,
-        "header": group.header.to_dict(),
+        "header": group.header.to_dict(exclude_region_pixels=exclude_pixels),
+        REGION_PIXELS_EXCLUDED_KEY: exclude_pixels,
         "column_names": list(group.column_names),
         "column_dtypes": list(group.column_dtypes),
-        "column_units": list(group.column_units),
+        "column_units": [unit_spec_to_dict(spec) for spec in group.column_units],
         "column_descriptions": list(group.column_descriptions),
         "row_count": group.row_count,
         "has_index": group.has_index,
@@ -820,18 +954,29 @@ def group_to_dict(group: GroupLayout) -> dict[str, Any]:
     }
 
 
-def group_from_dict(data: dict[str, Any]) -> GroupLayout:
+def group_from_dict(
+    data: dict[str, Any],
+    region_pixels: dict[str, npt.NDArray[np.generic]] | None = None,
+) -> GroupLayout:
+    """Rebuild a group, restoring any excluded region pixels by header path."""
     from uuid import UUID
 
     from opencosmo.header import OpenCosmoHeader
 
+    header_data = data["header"]
+    if data.get(REGION_PIXELS_EXCLUDED_KEY):
+        pixels = (region_pixels or {})[data["header_path"]]
+        header_data = {**header_data, "file": {**header_data["file"]}}
+        # Python ints validate much faster than numpy scalars.
+        header_data["file"]["region_pixels"] = pixels.tolist()
+
     return GroupLayout(
         path=data["path"],
         header_path=data["header_path"],
-        header=OpenCosmoHeader.from_dict(data["header"]),
+        header=OpenCosmoHeader.from_dict(header_data),
         column_names=tuple(data["column_names"]),
         column_dtypes=tuple(data["column_dtypes"]),
-        column_units=tuple(data["column_units"]),
+        column_units=tuple(unit_spec_from_dict(spec) for spec in data["column_units"]),
         column_descriptions=tuple(data["column_descriptions"]),
         row_count=int(data["row_count"]),
         has_index=bool(data["has_index"]),

@@ -27,6 +27,8 @@ class HealpixMapState:
     # Pixel of each raw row of ``dataset``'s handler. None means the raw row
     # number is the pixel (a full-sky map).
     raw_pixels: np.ndarray | None = None
+    # True when every rank holds the whole map rather than one partition of it.
+    replicated: bool = False
 
     def __post_init__(self):
         # Pixels are derived from the handler index, so it must cover every row.

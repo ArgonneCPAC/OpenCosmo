@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 from uuid import uuid1
 
 import h5py
@@ -23,7 +23,7 @@ from opencosmo.spatial.region import HealpixRegion
 from opencosmo.spatial.utils import combine_upwards
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from opencosmo.index import ChunkedIndex, DataIndex, SimpleIndex
     from opencosmo.io.schema import Schema
@@ -86,8 +86,13 @@ def __get_level_columns(
     key = f"level_{level}"
     if key in columns:
         level_data = columns[key]
+        if isinstance(level_data, h5py.Dataset | np.ndarray):
+            raise TypeError(f"Spatial index level {level} must be a group")
         return level_data["start"], level_data["size"]
-    return columns[f"{key}/start"], columns[f"{key}/size"]
+    start, size = columns[f"{key}/start"], columns[f"{key}/size"]
+    if isinstance(start, h5py.Group) or isinstance(size, h5py.Group):
+        raise TypeError(f"Spatial index level {level} start and size must be arrays")
+    return start, size
 
 
 def __get_level_data(
@@ -137,7 +142,7 @@ def get_region(spatial_index: SpatialIndex, region: Region | None) -> Region:
 
 
 def partition_index(
-    n_partitions: int, counts: h5py.Group, min_level: int
+    n_partitions: int, counts: Mapping[str, Any], min_level: int
 ) -> tuple[list[np.ndarray], int]:
     levels = [int(key.split("_")[1]) for key in counts]
     highest_level = max(levels)
@@ -211,7 +216,7 @@ def project_on_index(
 def partition(
     spatial_index: SpatialIndex,
     n_partitions: int,
-    counts: h5py.Group,
+    counts: Mapping[str, Any],
     min_level: int | None = None,
 ) -> Sequence[TreePartition]:
     min_level = 0 if min_level is None else min_level

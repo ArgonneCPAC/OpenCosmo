@@ -6,7 +6,7 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
-from astropy.table import vstack  # type: ignore
+from astropy.table import vstack
 
 from opencosmo.collection.healpix_map import operations as mapops
 from opencosmo.collection.healpix_map.state import HealpixMapState
@@ -20,12 +20,14 @@ from opencosmo.column import col
 from opencosmo.column.column import (
     Column,
     DerivedScalarValue,
-    EvaluatedColumn,
     mask_contains_scalar,
     resolve_mask_scalars,
 )
 from opencosmo.column.reducer import default_reducer
-from opencosmo.column.select import build_multi_dataset_selections
+from opencosmo.column.select import (
+    MissingColumnError,
+    build_multi_dataset_selections,
+)
 from opencosmo.dataset import operations as dsops
 from opencosmo.dataset.evaluate import build_evaluated_column
 from opencosmo.dataset.formats import (
@@ -41,8 +43,9 @@ from opencosmo.dataset.take import (
     get_random_take_index,
     get_range_take_index,
     get_rows_take_index,
+    validate_take_rows,
 )
-from opencosmo.index import empty, get_range, into_array, rebuild_by_ranges
+from opencosmo.index import empty, into_array, rebuild_by_ranges
 from opencosmo.io import iopen, specs
 from opencosmo.io.index_spec import index_spec_for
 from opencosmo.io.schema import FileEntry
@@ -58,7 +61,7 @@ from opencosmo.plugins.hook import fold
 from opencosmo.spatial.index import project_on_index
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable
+    from collections.abc import Callable, Generator, Iterable, Mapping
 
     import astropy.units as u
     import numpy.typing as npt
@@ -125,7 +128,7 @@ def open_state(
             ),
         )
         assert isinstance(opened, HealpixMapState)
-        healpix_map = opened
+        healpix_map = dataclasses.replace(opened, replicated=True)
 
     return from_dataset_states(leaves, maps=healpix_map, **open_kwargs)
 
@@ -145,8 +148,8 @@ def from_dataset_states(
 def with_units(
     state: LightconeState,
     convention: str | None,
-    conversions: dict[u.Unit, u.Unit],
-    **columns: u.Unit,
+    conversions: dict[u.UnitBase, u.UnitBase],
+    **columns: u.UnitBase,
 ) -> LightconeState:
     return __map_leaves(
         state, lambda leaf: dsops.with_units(leaf, convention, conversions, **columns)
@@ -156,7 +159,7 @@ def with_units(
 def filter(
     state: LightconeState,
     *masks: ColumnMask | CompoundColumnMask,
-    mode: str = "global",
+    mode: Literal["local", "global"] = "global",
 ) -> LightconeState:
     if not masks:
         return state
@@ -264,7 +267,7 @@ def with_redshift_range(
 
 
 def pixel_search(
-    state: LightconeState, pixels: npt.NDArray[np.int_], nside: int
+    state: LightconeState, pixels: npt.NDArray[np.integer], nside: int
 ) -> LightconeState:
     import healpy as hp
 
@@ -272,17 +275,18 @@ def pixel_search(
     if not level.is_integer() or level < 0:
         raise ValueError("nside must be a positive power of two!")
     level = int(level)
-    pixels = np.unique(np.atleast_1d(pixels))
-    if not np.isdtype(pixels.dtype, "integral") or len(pixels) == 0:
+    unique = np.unique(np.atleast_1d(pixels))
+    if not np.isdtype(unique.dtype, "integral") or len(unique) == 0:
         raise ValueError("Pixels must be a 1d array of positive integers")
-    if pixels[0] < 0 or pixels[-1] >= hp.nside2npix(nside):
+    if unique[0] < 0 or unique[-1] >= hp.nside2npix(nside):
         raise ValueError("Pixels must be a 1d array of positive integers")
+    query = unique.astype(np.int64)
 
     leaves = []
     for key, leaf in state.leaves:
         if leaf.spatial_index is None:
             raise ValueError("Lightcone does not have a spatial index!")
-        rows = project_on_index(leaf.spatial_index, level, leaf.raw_index, pixels)
+        rows = project_on_index(leaf.spatial_index, level, leaf.raw_index, query)
         leaves.append((key, dsops.take_rows(leaf, rows)))
     return __with_leaves(state, tuple(leaves))
 
@@ -297,16 +301,20 @@ def get_pixels(state: LightconeState, nside: int) -> np.ndarray:
 def select(
     state: LightconeState,
     *columns: str | Iterable[str],
-    mode: str = "global",
-    **derived_columns: ConstructedColumn,
+    mode: Literal["local", "global"] = "global",
+    **derived_columns: ConstructedColumn | DerivedScalarValue,
 ) -> LightconeState:
     if state.maps is not None:
-        selection_args, selection_kwargs = build_multi_dataset_selections(
+        selection_args, selection_kwargs, missing = build_multi_dataset_selections(
             {"map": set(state.maps.columns), "lightcone": set(state.columns)},
             {"map": len(state.maps), "lightcone": len(state)},
             columns,
             derived_columns,
         )
+        if missing:
+            raise MissingColumnError(
+                f"Columns {missing} could not be found in any datasets!"
+            )
         lightcone_columns = selection_args["lightcone"]
         lightcone_derived_columns = selection_kwargs["lightcone"]
         new_maps = mapops.select(
@@ -373,66 +381,89 @@ def drop(state: LightconeState, *columns: str | Iterable[str]) -> LightconeState
         dropped_columns.update({col_group} if isinstance(col_group, str) else col_group)
 
     current_columns = set(state.columns)
-    if missing := dropped_columns.difference(current_columns):
+    map_columns = set() if state.maps is None else set(state.maps.columns)
+    if missing := dropped_columns.difference(current_columns, map_columns):
         raise ValueError(
             f"Tried to drop columns that are not in this dataset: {missing}"
         )
-    return select(state, current_columns - dropped_columns)
+
+    new_maps = state.maps
+    if state.maps is not None and (map_dropped := dropped_columns & map_columns):
+        new_maps = mapops.drop(state.maps, map_dropped)
+
+    new_state = state
+    if lightcone_dropped := dropped_columns & current_columns:
+        # Map columns were handled above, so select only among lightcone columns
+        new_state = select(
+            dataclasses.replace(state, maps=None), current_columns - lightcone_dropped
+        )
+    return dataclasses.replace(new_state, maps=new_maps)
 
 
 def with_new_columns(
     state: LightconeState,
     descriptions: str | dict[str, str] | None = None,
     allow_overwrite: bool = False,
-    mode: str = "global",
-    **columns: ConstructedColumn | np.ndarray | u.Quantity,
+    mode: Literal["local", "global"] = "global",
+    **new_columns: ConstructedColumn | np.ndarray | u.Quantity,
 ) -> LightconeState:
+    return add_new_columns(state, new_columns, descriptions, allow_overwrite, mode)
+
+
+def add_new_columns(
+    state: LightconeState,
+    columns: Mapping[str, ConstructedColumn | np.ndarray],
+    descriptions: str | dict[str, str] | None = None,
+    allow_overwrite: bool = False,
+    mode: Literal["local", "global"] = "global",
+) -> LightconeState:
+    """
+    Mapping form of :py:func:`with_new_columns`. Column names are data here, so
+    they cannot collide with the option parameters.
+    """
+    scoped, child_scoped, array_args = partition_columns(dict(columns), state.scope)
+
     if descriptions is None:
         descriptions = {}
-    if any(isinstance(col, DerivedScalarValue) for col in columns.values()):
+    if any(isinstance(col, DerivedScalarValue) for col in scoped.values()):
         raise ValueError(
             "Scalar values cannot be added to an existing dataset, but can be retrieved with Dataset.select()"
         )
     reducer = default_reducer(mode)
-    columns = {
+    scoped = {
         k: v.with_reducer(reducer) if isinstance(v, Column) else v
-        for k, v in columns.items()
+        for k, v in scoped.items()
     }
-    derived: dict[str, ConstructedColumn] = {}
-    raw: dict[str, np.ndarray] = {}
-    for name, column in columns.items():
-        if isinstance(column, (Column, EvaluatedColumn)):
-            derived[name] = column
-        elif not isinstance(column, np.ndarray):
-            raise TypeError(f"Invalid column type: {type(columns)}")
-        elif len(column) != len(state):
+
+    for name, vals in array_args.items():
+        if len(vals) != len(state):
             raise ValueError(
-                f"New column {name} has length {len(column)} but this dataset "
+                f"New column {name} has length {len(vals)} but this dataset "
                 f"has length {len(state)}"
             )
-        else:
-            raw[name] = column
+    sort_index = get_sort_index(state, True)
 
-    if (sort_index := get_sort_index(state)) is not None:
-        inverse = np.argsort(sort_index)
-        raw = {name: raw_data[inverse] for name, raw_data in raw.items()}
+    array_args = {
+        name: array_args[sort_index] for name, array_args in array_args.items()
+    }
 
-    raw_child_columns = set(state.leaves[0][1].columns) | set(raw.keys())
-    _, child_scoped = partition_columns(derived, raw_child_columns, state.scope)
-    new_scope = state.scope.add(derived, raw_child_columns)
+    raw_child_column_names = set(state.leaves[0][1].columns) | set(array_args.keys())
+    new_scope = state.scope.add(scoped, raw_child_column_names)
 
     split_points = np.cumsum([len(leaf) for _, leaf in state.leaves])[:-1]
-    raw_split = {name: np.split(arr, split_points) for name, arr in raw.items()}
+    raw_split = {name: np.split(arr, split_points) for name, arr in array_args.items()}
     leaves = tuple(
         (
             key,
-            dsops.with_new_columns(
+            dsops.add_new_columns(
                 leaf,
+                {
+                    **{name: arrs[i] for name, arrs in raw_split.items()},
+                    **child_scoped,
+                },
                 descriptions,
                 allow_overwrite,
                 mode=mode,
-                **{name: arrs[i] for name, arrs in raw_split.items()},
-                **child_scoped,
             ),
         )
         for i, (key, leaf) in enumerate(state.leaves)
@@ -478,11 +509,10 @@ def evaluate(
         leaves = tuple(
             (
                 key,
-                dsops.with_new_columns(
+                dsops.insert_evaluated(
                     leaf,
-                    {},
+                    evaluated_column.with_kwargs(**leaf_kwargs(key)),
                     allow_overwrite,
-                    **{func.__name__: evaluated_column.with_kwargs(**leaf_kwargs(key))},
                 ),
             )
             for key, leaf in state.leaves
@@ -499,6 +529,7 @@ def evaluate(
             format,
             batch_size,
             allow_overwrite,
+            log=False,
             **evaluate_kwargs,
             **leaf_kwargs(key),
         )
@@ -557,17 +588,50 @@ def take_range(
 
 
 def take_rows(state: LightconeState, rows: DataIndex) -> LightconeState:
-    index_range = get_range(rows)
-    if index_range[0] < 0 or index_range[1] > len(state):
-        raise ValueError("Rows must be between 0 and the length of this dataset - 1")
+    """
+    Take a subset of rows. ``rows`` may be in any order but must not repeat; the
+    result keeps the lightcone's own row order.
+    """
+    rows = validate_take_rows(rows, len(state))
     rows = get_rows_take_index(state, rows, state.sort_key)
     return take_rows_unsorted(state, rows)
 
 
-def get_sort_index(state: LightconeState) -> np.ndarray | None:
-    """Physical row positions in sorted order, or None if the lightcone is unsorted."""
+def reorder_leaves(
+    state: LightconeState, per_leaf: Mapping[LeafKey, DataIndex]
+) -> LightconeState:
+    """
+    Reorder each leaf by its rows in ``per_leaf`` (positions in the leaf's
+    current order), kept in the order given and with repeats. Leaves missing
+    from ``per_leaf`` become empty. ``IndexUpdate`` hooks do not fire, and the
+    lightcone sort is dropped because it cannot hold an arbitrary order.
+    Internal only.
+    """
+    leaves = tuple(
+        (key, dsops.reorder(leaf, per_leaf.get(key, empty())))
+        for key, leaf in state.leaves
+    )
+    return lcst.from_leaves(
+        __prune_empty(leaves, keep_all_empty=False),
+        state.maps,
+        state.z_range,
+        state.hidden,
+        None,
+        state.scope,
+    )
+
+
+def get_sort_index(
+    state: LightconeState, inverse: bool = False
+) -> np.ndarray | slice | None:
+    """
+    Physical row positions in sorted order, or None if the lightcone is unsorted.
+
+    If invser = true, return the inverse transformation
+
+    """
     if state.sort_key is None:
-        return None
+        return np.s_[:]
     column, invert = state.sort_key
     data = np.concatenate(
         [
@@ -577,14 +641,19 @@ def get_sort_index(state: LightconeState) -> np.ndarray | None:
     )
     if invert:
         data = -data
-    return np.argsort(data)
+    sort = np.argsort(data)
+    if inverse:
+        return np.argsort(sort)
+    return sort
 
 
 def take_rows_unsorted(state: LightconeState, rows: DataIndex) -> LightconeState:
     """
-    Take rows by physical (stacked, unsorted) position. ``rows`` is assumed to be
-    sorted and in range.
+    Take rows by physical (stacked, unsorted) position. ``rows`` must be
+    ascending and in range.
     """
+    if not __is_ascending(rows):
+        raise RuntimeError("Lightcone rows must be in ascending order")
     sizes = np.fromiter((len(leaf) for _, leaf in state.leaves), dtype=np.int64)
     starts = np.zeros_like(sizes)
     starts[1:] = np.cumsum(sizes)[:-1]
@@ -597,7 +666,11 @@ def take_rows_unsorted(state: LightconeState, rows: DataIndex) -> LightconeState
 
 
 def make_schema(
-    state: LightconeState, path: str, min_size: int, no_stack: bool
+    state: LightconeState,
+    path: str,
+    min_size: int,
+    no_stack: bool,
+    canonical: bool = True,
 ) -> Schema:
     output_datasets = lcio.combine_adjacent_datasets(
         lcio.order_by_redshift_range(state.leaves),
@@ -618,7 +691,7 @@ def make_schema(
             # (get_all_entries / get_stacked_lightcone_order / sync_headers) in
             # lockstep, or cross-rank collectives mispair across steps.
             stack_lightcone_datasets_in_schema(
-                datasets, "/".join([path, str(step)]), None, no_stack
+                datasets, "/".join([path, str(step)]), None, no_stack, canonical
             )
             continue
 
@@ -629,24 +702,23 @@ def make_schema(
         )
 
         child_schemas = stack_lightcone_datasets_in_schema(
-            datasets, "/".join([path, str(step)]), zrange, no_stack
+            datasets, "/".join([path, str(step)]), zrange, no_stack, canonical
         )
         children.update(
             {f"{step}_{name}": schema for name, schema in child_schemas.items()}
         )
 
-    comm = get_comm_world()
-    rank = 0 if comm is None else comm.Get_rank()
     if state.maps is not None:
-        healpix_schema = mapops.make_schema(state.maps, f"{path}/healpix_maps")
-        if rank == 0:
-            children["healpix_maps"] = healpix_schema
+        # The map is replicated, so its schema already limits the data to rank 0.
+        children["healpix_maps"] = mapops.make_schema(
+            state.maps, f"{path}/healpix_maps"
+        )
     name = path.split("/")[-1]
     return make_collection_schema(name, FileEntry.LIGHTCONE, children=children)
 
 
 def __scalar_evaluator(
-    state: LightconeState, mode: str
+    state: LightconeState, mode: Literal["local", "global"]
 ) -> Callable[[DerivedScalarValue], Any]:
     """
     Build a function that evaluates a single DerivedScalarValue against
@@ -681,6 +753,14 @@ def __map_leaves(
 ) -> LightconeState:
     leaves = tuple((key, fn(leaf)) for key, leaf in state.leaves)
     return __with_leaves(state, __prune_empty(leaves), maps=maps)
+
+
+def __is_ascending(rows: DataIndex) -> bool:
+    if isinstance(rows, np.ndarray):
+        return bool(np.all(rows[1:] > rows[:-1]))
+    nonempty = rows[1] > 0
+    starts, sizes = rows[0][nonempty], rows[1][nonempty]
+    return bool(np.all(starts[1:] >= starts[:-1] + sizes[:-1]))
 
 
 def __with_leaves(
@@ -736,6 +816,6 @@ def __prune_empty(
 
 def __sorted_to_physical(state: LightconeState, index: DataIndex) -> DataIndex:
     sort_index = get_sort_index(state)
-    if sort_index is None:
+    if not isinstance(sort_index, np.ndarray):
         return index
     return np.sort(sort_index[into_array(index)])

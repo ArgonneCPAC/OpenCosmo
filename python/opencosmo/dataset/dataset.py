@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Literal,
 )
 from warnings import warn
 
-import astropy.units as u  # type: ignore
+import astropy.units as u
 import numpy as np
-from astropy.table import QTable  # type: ignore
+from astropy.table import QTable
 
 import opencosmo.dataset.state as st
 from opencosmo.dataset import operations as dsops
@@ -17,8 +18,11 @@ from opencosmo.deprecated import deprecated
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Mapping
 
+    from annotated_types import Ge
+
     from opencosmo.column.column import (
         ColumnMask,
+        CompoundColumnMask,
         ConstructedColumn,
         DerivedScalarValue,
     )
@@ -67,7 +71,7 @@ class Dataset:
         return len(self.__state)
 
     def __dir__(self):
-        return list(self.header.parameters.keys()) + super().__dir__()
+        return list(self.header.parameters.keys()).extend(super().__dir__())
 
     def __enter__(self):
         # Need to write tests
@@ -128,7 +132,7 @@ class Dataset:
         return self.__state.descriptions
 
     @property
-    def units(self) -> dict[str, u.Unit | None]:
+    def units(self) -> dict[str, u.UnitBase | None]:
         """
         Return the current units of all columns in the dataset. Columns without units will
         return None.
@@ -185,13 +189,15 @@ class Dataset:
         """
         # should rename this, dataset.data can get confusing
         # Also the point is that there's MORE data than just the table
-        return self.get_data("astropy")
+        data = self.get_data("astropy")
+        assert isinstance(data, (QTable, u.Quantity))
+        return data
 
     def get_data(
         self,
-        format="astropy",
-        unpack=True,
-        wrap_single=False,
+        format: str = "astropy",
+        unpack: bool = True,
+        wrap_single: bool = False,
         **kwargs,
     ) -> OpenCosmoData:
         """
@@ -238,7 +244,7 @@ class Dataset:
             format = kwargs["output"]
         return dsops.get_data(self.__state, format, unpack, wrap_single, **kwargs)
 
-    def bound(self, region: Region, select_by: str | None = None):
+    def bound(self, region: Region, select_by: str | None = None) -> Dataset:
         """
         Restrict the dataset to some subregion. The subregion will always be evaluated
         in the same units as the current dataset. For example, if the dataset is
@@ -246,10 +252,18 @@ class Dataset:
         comoving Mpc. However Region objects themselves do not carry units.
         See :doc:`spatial_ref` for details of how to construct regions.
 
+        This method is exact: it reads the coordinates of particles or objects in
+        cells on the region boundary and keeps only those inside. It has no
+        ``snap`` argument. :py:meth:`opencosmo.ParticleCollection.bound` instead
+        selects whole octree cells without checking coordinates.
+
         Parameters
         ----------
         region: opencosmo.spatial.Region
             The region to query.
+        select_by: str, optional
+            The coordinates to query with, for datasets that have more than one
+            set.
 
         Returns
         -------
@@ -258,10 +272,7 @@ class Dataset:
 
         Raises
         ------
-        ValueError
-            If the query region does not overlap with the region this dataset resides
-            in
-        AttributeError:
+        AttributeError
             If the dataset does not contain a spatial index
         """
 
@@ -272,9 +283,9 @@ class Dataset:
     def evaluate(
         self,
         func: Callable,
-        vectorize=False,
-        insert=True,
-        format="astropy",
+        vectorize: bool = False,
+        insert: bool = True,
+        format: str = "astropy",
         batch_size: int = -1,
         allow_overwrite: bool = False,
         **evaluate_kwargs,
@@ -284,9 +295,13 @@ class Dataset:
         the result as new columns in the dataset.
 
         This function is the equivalent of :py:meth:`with_new_columns <opencosmo.Dataset.with_new_columns>`
-        for cases where the new column is not a simple algebraic combination of existing columns. Unlike
-        :code:`with_new_columns`, this method will evaluate the results immediately and the resulting
-        columns will not change under unit transformations. You may also choose to simply return the result
+        for cases where the new column is not a simple algebraic combination of existing columns. Because
+        the function is not an algebraic expression, OpenCosmo cannot infer how its output transforms
+        between unit conventions. Inserted columns are always evaluated in the unit convention and
+        unit conversions this dataset has when :code:`evaluate` is called, including after a later :code:`with_units` call
+        or when written to disk. Unitless outputs never change between conventions, and Astropy
+        quantity outputs only convert towards the "physical" convention. See
+        :ref:`Evaluated Columns and Unit Conventions` for details. You may also choose to simply return the result
         instead of adding it as a column.
 
         The function can take one of two supported kinds of inputs:
@@ -371,6 +386,7 @@ class Dataset:
             format,
             batch_size,
             allow_overwrite,
+            log=True,
             **evaluate_kwargs,
         )
         if not insert:
@@ -380,8 +396,8 @@ class Dataset:
     def evaluate_to_dataset(
         self,
         func: Callable,
-        vectorize=False,
-        format="astropy",
+        vectorize: bool = False,
+        format: str = "astropy",
         batch_size: int = -1,
         allow_overwrite: bool = False,
         **evaluate_kwargs,
@@ -441,7 +457,11 @@ class Dataset:
             )
         )
 
-    def filter(self, *masks: ColumnMask, mode: str = "global") -> Dataset:
+    def filter(
+        self,
+        *masks: ColumnMask | CompoundColumnMask,
+        mode: Literal["local", "global"] = "global",
+    ) -> Dataset:
         """
         Filter the dataset based on some criteria. See :ref:`Querying Based on Column
         Values` for more information.
@@ -505,7 +525,7 @@ class Dataset:
     def select(
         self,
         *columns: str | Iterable[str],
-        mode: str = "global",
+        mode: Literal["local", "global"] = "global",
         **derived_columns: ConstructedColumn | DerivedScalarValue,
     ) -> Dataset:
         """
@@ -624,7 +644,10 @@ class Dataset:
         )
 
     def take(
-        self, n: int, at: str = "random", mode: Literal["local", "global"] = "local"
+        self,
+        n: Annotated[int, Ge(0)],
+        at: Literal["start", "end", "random"] = "random",
+        mode: Literal["local", "global"] = "local",
     ) -> Dataset:
         """
         Create a new dataset from some number of rows from this dataset.
@@ -667,7 +690,10 @@ class Dataset:
         return Dataset(new_state)
 
     def take_range(
-        self, start: int, end: int, mode: Literal["local", "global"] = "local"
+        self,
+        start: Annotated[int, Ge(0)],
+        end: Annotated[int, Ge(0)],
+        mode: Literal["local", "global"] = "local",
     ) -> Dataset:
         """
         Create a new dataset from a row range in this dataset. We use standard
@@ -706,10 +732,12 @@ class Dataset:
         new_state = dsops.take_range(self.__state, start, end, mode)
         return Dataset(new_state)
 
-    def take_rows(self, rows: np.ndarray | DataIndex):
+    def take_rows(self, rows: np.ndarray | DataIndex) -> Dataset:
         """
         Take the rows of a dataset specified by the :code:`rows` argument.
-        :code:`rows` should be an array of integers.
+        :code:`rows` should be an array of integers. They may be given in any
+        order but must not repeat. The result keeps this dataset's row order
+        (its sort order, if sorted), not the order of :code:`rows`.
 
         Parameters:
         -----------
@@ -723,7 +751,7 @@ class Dataset:
         -------
         ValueError:
             If any of the indices is less than 0 or greater than the length of the
-            dataset.
+            dataset, or if any index is repeated.
 
         """
         new_state = dsops.take_rows(self.__state, rows)
@@ -733,9 +761,9 @@ class Dataset:
         self,
         descriptions: str | dict[str, str] | None = None,
         allow_overwrite: bool = False,
-        mode: str = "global",
+        mode: Literal["local", "global"] = "global",
         **new_columns: ConstructedColumn | np.ndarray | u.Quantity,
-    ):
+    ) -> Dataset:
         """
         Create a new dataset with additional columns. These new columns can be derived
         from columns already in the dataset, a numpy array, or an astropy quantity
@@ -814,9 +842,10 @@ class Dataset:
 
     def with_units(
         self,
-        convention: str | None = None,
-        conversions: dict[u.Unit, u.Unit] | None = None,
-        **columns: u.Unit,
+        convention: Literal["scalefree", "comoving", "physical", "unitless"]
+        | None = None,
+        conversions: dict[u.UnitBase, u.UnitBase] | None = None,
+        **columns: u.UnitBase,
     ) -> Dataset:
         r"""
         Create a new dataset from this one with a different unit convention, and/or

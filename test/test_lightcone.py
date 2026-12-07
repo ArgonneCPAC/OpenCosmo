@@ -57,7 +57,7 @@ def test_open_lightcone_with_map_and_make_cutouts(
     assert lightcone.map_columns == ["ksz", "tsz"]
 
     lightcone = lightcone.take_rows(np.array([0, 1], dtype=np.int64))
-    results = list(lightcone.cutouts(size=5 * u.arcmin, npix=16))
+    results = list(lightcone.cutouts(angular_size=5 * u.arcmin, npix=16))
 
     assert len(results) == len(lightcone) == 2
     for row, cutout in results:
@@ -68,6 +68,46 @@ def test_open_lightcone_with_map_and_make_cutouts(
         assert np.allclose(
             center, [row["ra"].to_value(u.deg), row["dec"].to_value(u.deg)]
         )
+
+
+def test_lightcone_cutouts_single_row(
+    haloproperties_600_path, haloproperties_601_path, test_data
+):
+    lightcone = oc.open(
+        haloproperties_600_path, haloproperties_601_path, test_data.healpix_map
+    ).take(1, at="start")
+
+    results = list(lightcone.cutouts(angular_size=5 * u.arcmin, npix=8))
+
+    assert len(results) == 1
+    assert [hdu.name for hdu in results[0][1]] == ["PRIMARY", "KSZ", "TSZ"]
+
+
+def test_lightcone_select_drop_map_columns(
+    haloproperties_600_path, haloproperties_601_path, test_data
+):
+    lightcone = oc.open(
+        haloproperties_600_path, haloproperties_601_path, test_data.healpix_map
+    )
+    lightcone_columns = set(lightcone.columns)
+
+    selected = lightcone.select("ra", "dec", "tsz")
+    assert set(selected.columns) == {"ra", "dec"}
+    assert selected.map_columns == ["tsz"]
+
+    map_dropped = lightcone.drop("ksz")
+    assert set(map_dropped.columns) == lightcone_columns
+    assert map_dropped.map_columns == ["tsz"]
+
+    both_dropped = lightcone.drop("ksz", "fof_halo_mass")
+    assert set(both_dropped.columns) == lightcone_columns - {"fof_halo_mass"}
+    assert both_dropped.map_columns == ["tsz"]
+
+    catalog_dropped = lightcone.drop("fof_halo_mass")
+    assert catalog_dropped.map_columns == ["ksz", "tsz"]
+
+    with pytest.raises(ValueError, match="not in this dataset"):
+        lightcone.drop("not_a_column")
 
 
 def test_lightcone_physical_units(haloproperties_600_path):
@@ -839,7 +879,7 @@ def test_lc_scope_producer_partition(haloproperties_600_path, haloproperties_601
     scope = derived.scope
     placeholder_ids = {id(p) for p in scope.placeholders}
     derived_ids = {id(p) for p in scope.derived_producers}
-    all_ids = {id(p) for p in scope.producers}
+    all_ids = {id(p) for p in scope.producers.values()}
     assert len(placeholder_ids) >= 1
     assert placeholder_ids.isdisjoint(derived_ids)
     assert placeholder_ids | derived_ids == all_ids
@@ -977,3 +1017,19 @@ def test_lc_scope_nested_lightcone(diffsky_core_path):
     raw = np.asarray(data["logsm_obs"])
     expected = raw - np.mean(raw)
     assert np.allclose(np.sort(centered), np.sort(expected), rtol=1e-6)
+
+
+def test_lc_take_rows_unordered(haloproperties_600_path, haloproperties_601_path):
+    ds = oc.open(haloproperties_600_path, haloproperties_601_path)
+    tags = ds.select("fof_halo_tag").get_data("numpy")
+    rows = np.array([len(ds) - 1, 0, 5], dtype=np.int64)
+    taken = ds.take_rows(rows).select("fof_halo_tag").get_data("numpy")
+    np.testing.assert_array_equal(taken, tags[np.sort(rows)])
+
+
+def test_lc_take_rows_rejects_duplicates(
+    haloproperties_600_path, haloproperties_601_path
+):
+    ds = oc.open(haloproperties_600_path, haloproperties_601_path)
+    with pytest.raises(ValueError, match="must not contain duplicates"):
+        ds.take_rows(np.array([3, 3, 5], dtype=np.int64))

@@ -118,6 +118,44 @@ In some cases you may want to operate on may rows at once, but it would not be f
 
 Setting :code:`batch_size` causes :code:`vectorize` to be ignored. Data will be passed into your function in batches which are *at most* this size. In certain cases they may also be smaller, but they will never be larger.
 
+Evaluated Columns and Unit Conventions
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A column inserted with :py:meth:`evaluate <opencosmo.Dataset.evaluate>` is always
+evaluated in the unit convention the dataset was in when ``evaluate`` was called. Your
+function always receives its inputs in that convention, even if you later change the
+dataset's convention with :py:meth:`with_units <opencosmo.Dataset.with_units>` or write
+the dataset to disk.
+
+What happens in other conventions depends on what your function returns:
+
+- **Unitless outputs** (plain NumPy arrays, or values that drop their units with
+  ``.value``) are stored as they are and never change between conventions. For example,
+  ``np.log10(fof_halo_mass.value)`` evaluated in the "comoving" convention is the log of
+  the mass in Msun, and keeps those values if you switch to "scalefree", where the mass
+  column itself is in Msun/h.
+- **Astropy quantity outputs** can convert towards the "physical" convention, but never
+  towards a less physical convention than the one they were evaluated in. Their units and
+  values are left unchanged in those conventions.
+
+  - Evaluated in "physical": the output is treated as a proper (non-comoving) quantity.
+    Its units and values are the same in every convention.
+  - Evaluated in "comoving": the output is treated as comoving if any of the length
+    inputs are comoving. It is scaled by the scale factor in "physical", and keeps its
+    comoving units and values in "scalefree".
+  - Evaluated in "scalefree": the same as "comoving", except that factors of little h in
+    the output's units are also removed when converting to "comoving" or "physical".
+
+If the inputs to a comoving or scalefree column mix comoving and proper lengths,
+OpenCosmo emits a warning and treats the output as comoving.
+
+Explicit unit conversions in effect when ``evaluate`` is called (for example
+``with_units(sod_halo_R500c=u.kpc)``) are kept with the column in the same way: the
+function always receives ``sod_halo_R500c`` in kpc, even if you later convert the column
+to another unit or write the dataset. Conversions applied after ``evaluate`` do not change
+the inputs the function receives. Quantity outputs still follow any conversions you apply
+to the output column itself.
+
 Building a Dataset from Evaluated Results
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -234,11 +272,24 @@ If you have a nested :py:class:`StructureCollection <opencosmo.StructureCollecti
         }
    )
 
-Currently, there are three use cases that are supported if you want the data to be inserted as a new column:
+Using Column Names as Arguments
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-1. You evaluate using data from multiple datasets in the collection, and insert into the halo_properties or galaxy_properties dataset.
-2. You evaluate using the data from a single dataset (chunked by structure), and insert the results into that dataset
-3. You evaaluate using all the data in a single dataset, and insert into that dataset (using :py:meth:`evaluate_on_dataset <opencosmo.StructureCollection.evaluate_on_dataset>`)
+If you do not explicitly list columns, and your function does not take the names of datasets as parameter, OpenCosmo will attempt to infer which columns come from which datasets:
+
+.. code-block:: python
+
+        collection = oc.open("haloproperties.hdf5", "haloparticles.hdf5")
+
+        def gas_fraction(fof_halo_mass, rho, mass):
+                return np.sum(mass[rho > 0]) / fof_halo_mass
+
+        collection = collection.with_datasets(["halo_properties", "gas_particles"])
+        collection = collection.evaluate(gas_fraction, insert=True)
+
+Columns from the halo or galaxy properties are passed as single values, and columns from other datasets are passed as arrays that hold the rows belonging to the current structure. Columns in nested collections can be used as well. For example, :code:`gal_mass_star` gives the stellar masses of every galaxy in the halo. The results are inserted into the halo or galaxy properties dataset.
+
+A column name can appear in more than one dataset. For example, every particle species has an :code:`x` column. In that case, :py:meth:`evaluate <opencosmo.StructureCollection.evaluate>` raises an error instead of guessing. You can remove the datasets you don't need with :py:meth:`with_datasets <opencosmo.StructureCollection.with_datasets>`, as above, or use dataset names as arguments to say exactly where each column comes from.
 
 Evaluating on a Single Dataset in a Structure Collection
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

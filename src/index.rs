@@ -17,7 +17,7 @@ pub(crate) mod index {
         Ok(unpack_array::<i64, 1>(index)?)
     }
 
-    fn unpack_chunked_index<'py>(
+    pub(crate) fn unpack_chunked_index<'py>(
         start: &Bound<'py, PyAny>,
         size: &Bound<'py, PyAny>,
     ) -> PyResult<(PyReadonlyArray1<'py, i64>, PyReadonlyArray1<'py, i64>)> {
@@ -37,7 +37,7 @@ pub(crate) mod index {
         get_simple_range(index_arr.as_array())
     }
     fn get_simple_range(index: ArrayView1<'_, i64>) -> PyResult<(i64, i64)> {
-        if index.len() == 0 {
+        if index.is_empty() {
             return Ok((0, 0));
         }
         let mut index_range = (index[0], index[0]);
@@ -65,7 +65,7 @@ pub(crate) mod index {
         start: ArrayView1<'_, i64>,
         size: ArrayView1<'_, i64>,
     ) -> PyResult<(i64, i64)> {
-        if start.len() == 0 {
+        if start.is_empty() {
             return Ok((0, 0));
         }
         let mut index_range = (start[0], start[0] + size[0]);
@@ -107,7 +107,7 @@ pub(crate) mod index {
         range_size: ArrayView1<'_, i64>,
     ) -> Array1<i64> {
         let mut output = Array1::<i64>::zeros(range_start.len());
-        if start.len() == 0 {
+        if start.is_empty() {
             return output;
         }
         let end = &start + &size;
@@ -233,7 +233,7 @@ pub(crate) mod index {
         take_start: ArrayView1<'_, i64>,
         take_size: ArrayView1<'_, i64>,
     ) -> Result<(Array1<i64>, Array1<i64>), PyErr> {
-        if take_start.len() == 0 {
+        if take_start.is_empty() {
             return Ok((Array1::<i64>::zeros(0), Array1::<i64>::zeros(0)));
         }
         let mut output_start: Vec<i64> = Vec::new();
@@ -348,7 +348,7 @@ pub(crate) mod index {
         let mut outputs: Vec<(Vec<i64>, Vec<i64>)> =
             (0..n_datasets).map(|_| (Vec::new(), Vec::new())).collect();
 
-        if starts.len() == 0 || n_datasets == 0 {
+        if starts.is_empty() || n_datasets == 0 {
             return outputs
                 .into_iter()
                 .map(|(st, si)| (Array1::from_vec(st), Array1::from_vec(si)))
@@ -402,6 +402,78 @@ pub(crate) mod index {
             size_arr.as_array(),
         );
         PyList::new(py, output.drain(0..).map(|a| a.into_pyarray(py)))
+    }
+
+    #[pyfunction(name = "union_chunked")]
+    fn union_chunked_py<'py>(
+        py: Python<'py>,
+        a_start: &Bound<'_, PyAny>,
+        a_size: &Bound<'_, PyAny>,
+        b_start: &Bound<'_, PyAny>,
+        b_size: &Bound<'_, PyAny>,
+    ) -> PyResult<(Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>)> {
+        let (a_start_arr, a_size_arr) = unpack_chunked_index(a_start, a_size)?;
+        let (b_start_arr, b_size_arr) = unpack_chunked_index(b_start, b_size)?;
+        let (starts, sizes) = union_chunked(
+            a_start_arr.as_array(),
+            a_size_arr.as_array(),
+            b_start_arr.as_array(),
+            b_size_arr.as_array(),
+        )?;
+        Ok((starts.into_pyarray(py), sizes.into_pyarray(py)))
+    }
+
+    /// Union of two chunked indices as sorted, disjoint, non-adjacent chunks.
+    /// Zero-size chunks are dropped. Chunk ends and merged sizes are assumed
+    /// to fit in i64.
+    fn union_chunked(
+        a_start: ArrayView1<'_, i64>,
+        a_size: ArrayView1<'_, i64>,
+        b_start: ArrayView1<'_, i64>,
+        b_size: ArrayView1<'_, i64>,
+    ) -> PyResult<(Array1<i64>, Array1<i64>)> {
+        let mut ranges = Vec::with_capacity(a_start.len() + b_start.len());
+        for (&start, &size) in
+            zip(a_start.iter(), a_size.iter()).chain(zip(b_start.iter(), b_size.iter()))
+        {
+            if size < 0 {
+                return Err(PyValueError::new_err(
+                    "chunk sizes must be non-negative in a chunked index!",
+                ));
+            }
+            if size == 0 {
+                continue;
+            }
+            ranges.push((start, start.wrapping_add(size)));
+        }
+        ranges.sort_unstable();
+
+        let mut output_start: Vec<i64> = Vec::with_capacity(ranges.len());
+        let mut output_size: Vec<i64> = Vec::with_capacity(ranges.len());
+        let mut current: Option<(i64, i64)> = None;
+        let mut flush = |(start, end): (i64, i64)| {
+            output_start.push(start);
+            output_size.push(end.wrapping_sub(start));
+        };
+        for (start, end) in ranges {
+            current = match current {
+                Some((cur_start, cur_end)) if start <= cur_end => {
+                    Some((cur_start, cur_end.max(end)))
+                }
+                Some(done) => {
+                    flush(done);
+                    Some((start, end))
+                }
+                None => Some((start, end)),
+            };
+        }
+        if let Some(done) = current {
+            flush(done);
+        }
+        Ok((
+            Array1::from_vec(output_start),
+            Array1::from_vec(output_size),
+        ))
     }
 
     #[pyfunction(name = "project_chunked_on_simple")]
@@ -458,7 +530,7 @@ pub(crate) mod index {
         let n_ranges = range_starts.len();
         let mut outputs: Vec<Vec<i64>> = (0..n_ranges).map(|_| Vec::new()).collect();
 
-        if n_ranges == 0 || index.len() == 0 {
+        if n_ranges == 0 || index.is_empty() {
             return outputs.into_iter().map(Array1::from_vec).collect();
         }
 

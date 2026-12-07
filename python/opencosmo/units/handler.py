@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -9,6 +10,7 @@ from opencosmo.units import UnitConvention
 from opencosmo.units.get import (
     UnitApplicator,
     get_unit_applicators_dict,
+    known_unit_is_comoving,
     parse_unit_string,
 )
 
@@ -17,18 +19,21 @@ if TYPE_CHECKING:
     from uuid import UUID
 
     import numpy as np
-    from astropy.cosmology import Cosmology
 
+    from opencosmo.dtypes.cosmology import FlrwCosmology
     from opencosmo.header import OpenCosmoHeader
+    from opencosmo.units.spec import UnitSpec
+    from opencosmo.units.types import AnyUnit, UnitValue
 
 
 def make_unit_handler_from_units(
-    columns: dict[str, u.Unit | None],
+    columns: Mapping[str, UnitValue],
     header: OpenCosmoHeader,
     target_convention: UnitConvention | None = None,
+    is_comoving: Mapping[str, bool | None] | None = None,
 ):
     applicators = get_unit_applicators_dict(
-        columns, header.file.unit_convention, header.cosmology
+        columns, header.file.unit_convention, header.cosmology, is_comoving
     )
     if target_convention is None:
         target_convention = header.file.unit_convention
@@ -43,19 +48,34 @@ def make_unit_handler_from_units(
     )
 
 
-def make_unit_handler_from_unit_strings(
-    unit_strings: dict[str, str | None],
+def make_unit_handler_from_unit_specs(
+    unit_specs: dict[str, UnitSpec],
     header: OpenCosmoHeader,
     target_convention: UnitConvention | None = None,
 ):
     """
     Cached-metadata counterpart to `make_unit_handler_from_units`. Builds a
-    `UnitHandler` from unit strings captured during discovery (e.g.
-    `DatasetTarget.column_units`) rather than reading `unit` attributes
+    `UnitHandler` from unit specs captured during discovery (e.g.
+    `DatasetTarget.column_units`) rather than reading unit attributes
     from live h5py datasets.
     """
-    columns = {name: parse_unit_string(us) for name, us in unit_strings.items()}
-    return make_unit_handler_from_units(columns, header, target_convention)
+    units = {name: parse_unit_string(spec.unit) for name, spec in unit_specs.items()}
+    is_comoving = {
+        name: spec.is_comoving
+        if spec.is_comoving is not None
+        else known_unit_is_comoving(spec.unit)
+        for name, spec in unit_specs.items()
+    }
+    return make_unit_handler_from_units(units, header, target_convention, is_comoving)
+
+
+@dataclass(frozen=True)
+class UnitContext:
+    """The unit convention and explicit conversions a dataset is in."""
+
+    convention: UnitConvention
+    conversions: tuple[tuple[str, u.UnitBase], ...] = ()
+    column_conversions: tuple[tuple[str, u.UnitBase], ...] = ()
 
 
 class UnitHandler:
@@ -63,10 +83,10 @@ class UnitHandler:
         self,
         base_convention: UnitConvention,
         current_convention: UnitConvention,
-        cosmology: Cosmology,
+        cosmology: FlrwCosmology,
         applicators: dict[str, UnitApplicator],
-        conversions: dict[str, u.Unit] | None = None,
-        column_conversions: dict[str, u.Unit] | None = None,
+        conversions: dict[str, u.UnitBase] | None = None,
+        column_conversions: dict[str, u.UnitBase] | None = None,
     ):
         if column_conversions is None:
             column_conversions = {}
@@ -90,7 +110,31 @@ class UnitHandler:
         return self.__base_convention
 
     @property
-    def blanket_conversions(self) -> dict[u.Unit, u.Unit]:
+    def context(self) -> UnitContext:
+        return UnitContext(
+            self.__current_convention,
+            tuple(sorted(self.__conversions.items())),
+            tuple(sorted(self.__column_conversions.items())),
+        )
+
+    def with_context(self, context: UnitContext):
+        # Conversions in a context were verified when it was recorded. Columns that
+        # no longer exist are skipped.
+        return UnitHandler(
+            self.__base_convention,
+            context.convention,
+            self.__cosmology,
+            self.__applicators,
+            dict(context.conversions),
+            {
+                name: unit
+                for name, unit in context.column_conversions
+                if name in self.__applicators
+            },
+        )
+
+    @property
+    def blanket_conversions(self) -> dict[u.UnitBase, u.UnitBase]:
         return {u.Unit(source): target for source, target in self.__conversions.items()}
 
     @property
@@ -118,10 +162,19 @@ class UnitHandler:
         } | self.__column_conversions
 
     @cached_property
+    def comoving_flags(self) -> dict[str, bool]:
+        """Whether the lengths in each unitful column's unit are comoving."""
+        return {
+            key: app.is_comoving
+            for key, app in self.__applicators.items()
+            if app.base_unit is not None
+        }
+
+    @cached_property
     def unitless_columns(self):
         return {key for key, app in self.__applicators.items() if app.base_unit is None}
 
-    def with_static_columns(self, **columns: u.Unit):
+    def with_static_columns(self, **columns: AnyUnit | None):
         new_applicators = {}
         for colname, unit in columns.items():
             new_applicators[colname] = UnitApplicator.static(
@@ -136,12 +189,39 @@ class UnitHandler:
             self.__column_conversions,
         )
 
-    def with_new_columns(self, **columns: u.Unit):
-        new_applicators = {}
-        for colname, unit in columns.items():
-            new_applicators[colname] = UnitApplicator.from_unit(
-                unit, self.__base_convention, self.__cosmology
+    def with_new_columns(
+        self, units: Mapping[str, UnitValue], is_comoving: Mapping[str, bool]
+    ):
+        new_applicators = {
+            colname: UnitApplicator.from_unit(
+                unit,
+                self.__base_convention,
+                self.__cosmology,
+                is_comoving.get(colname, True),
             )
+            for colname, unit in units.items()
+        }
+        return UnitHandler(
+            self.__base_convention,
+            self.__current_convention,
+            self.__cosmology,
+            self.__applicators | new_applicators,
+            self.__conversions,
+            self.__column_conversions,
+        )
+
+    def with_pinned_columns(
+        self,
+        units: Mapping[str, UnitValue],
+        convention: UnitConvention,
+        is_comoving: bool,
+    ):
+        new_applicators = {
+            colname: UnitApplicator.pinned(
+                unit, convention, self.__cosmology, is_comoving
+            )
+            for colname, unit in units.items()
+        }
         return UnitHandler(
             self.__base_convention,
             self.__current_convention,
@@ -152,7 +232,7 @@ class UnitHandler:
         )
 
     def verify_conversions(
-        self, conversions: dict[str, u.Unit], convention: UnitConvention
+        self, conversions: dict[str, u.UnitBase], convention: UnitConvention
     ):
         conversion_keys = set(conversions.keys())
         unitless_columns = self.unitless_columns.intersection(conversion_keys)
@@ -172,7 +252,7 @@ class UnitHandler:
         )
 
     def with_conversions(
-        self, conversions: dict[u.Unit, u.Unit], columns: dict[str, u.Unit]
+        self, conversions: dict[u.UnitBase, u.UnitBase], columns: dict[str, u.UnitBase]
     ):
         if not conversions and not columns:
             return self
@@ -244,27 +324,3 @@ class UnitHandler:
                 elif column_conversion is not None:
                     output.setdefault(uuid, {})[colname] = column.to(column_conversion)
         return output
-
-    def apply_units(self, data: dict[str, np.ndarray], unit_kwargs):
-        if self.__current_convention == UnitConvention.UNITLESS:
-            return data
-        columns = {}
-
-        for colname, value in data.items():
-            applicator = self.__applicators.get(colname)
-            column_conversion = self.__column_conversions.get(colname)
-            if applicator is not None and applicator.base_unit is not None:
-                unitful_value = applicator.apply(
-                    value, self.__current_convention, unit_kwargs=unit_kwargs
-                )
-                assert isinstance(unitful_value, u.Quantity)
-                unit_conversion = self.__conversions.get(str(unitful_value.unit))
-                if unit_conversion is not None and column_conversion is None:
-                    unitful_value = unitful_value.to(unit_conversion)
-                elif column_conversion is not None:
-                    unitful_value = unitful_value.to(column_conversion)
-                columns[colname] = unitful_value
-            else:
-                columns[colname] = value
-
-        return columns

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Literal,
 )
 from warnings import warn
 
+import numpy as np
 from astropy.coordinates import SkyCoord
 
 import opencosmo as oc
@@ -27,14 +29,16 @@ if TYPE_CHECKING:
     )
     from uuid import UUID
 
-    import astropy.units as u  # type: ignore
-    import numpy as np
+    import astropy.units as u
     import numpy.typing as npt
+    from annotated_types import Ge
     from astropy.io import fits
 
     from opencosmo.column.column import (
         ColumnMask,
+        CompoundColumnMask,
         ConstructedColumn,
+        DerivedScalarValue,
     )
     from opencosmo.dataset import Dataset
     from opencosmo.header import OpenCosmoHeader
@@ -120,7 +124,7 @@ class Lightcone:
             return object.__getattribute__(self, key)
 
     def __dir__(self):
-        return list(self.header.parameters.keys()) + super().__dir__()
+        return [*self.header.parameters, *super().__dir__()]
 
     @property
     def header(self) -> OpenCosmoHeader:
@@ -195,7 +199,7 @@ class Lightcone:
         return self.__state.descriptions
 
     @property
-    def units(self) -> dict[str, u.Unit | None]:
+    def units(self) -> dict[str, u.UnitBase | None]:
         """
         Return the units of the columns in this lightcone. Columns without a unit will
         return a value of None
@@ -334,17 +338,17 @@ class Lightcone:
         return self.get_data("astropy")
 
     def cutouts(
-        self, size: float | u.Quantity, npix: int = 64
+        self, angular_size: float | u.Quantity, npix: int = 64
     ) -> Generator[tuple[dict[str, float | u.Quantity], fits.HDUList], None, None]:
         """Create square map cutouts centered on the catalog objects.
 
         The map opened alongside this lightcone is sampled around each object's
         ``ra`` and ``dec`` coordinates. Each result contains the catalog row and
-        a FITS HDU list holding the corresponding square cutout.
+        a FITS HDU list, with one image HDU per map column.
 
         Parameters
         ----------
-        size : float or astropy.units.Quantity
+        angular_size : float or astropy.units.Quantity
             Angular width of each cutout. Values without units are assumed to
             be in degrees. Must be positive.
         npix : int, default=64
@@ -362,11 +366,12 @@ class Lightcone:
         Raises
         ------
         ValueError
-            If no map was opened with the lightcone, if ``size`` has
-            non-angular units, or if ``size`` or ``npix`` is not positive.
+            If no map was opened with the lightcone, if ``angular_size`` has
+            non-angular units, or if ``angular_size`` or ``npix`` is not
+            positive.
         TypeError
-            If ``size`` is not a scalar number or quantity, or ``npix`` is not
-            an integer.
+            If ``angular_size`` is not a scalar number or quantity, or
+            ``npix`` is not an integer.
 
         Notes
         -----
@@ -386,12 +391,13 @@ class Lightcone:
             )
 
         coordinates = lcops.get_data(lcops.select(self.__state, "ra", "dec"))
-        centers = SkyCoord(**coordinates)
-        cutouts = mapops.cutouts(self.__state.maps, centers, size, npix=npix)
+        # A single-row lightcone materializes scalar coordinates
+        centers = SkyCoord(**{k: np.atleast_1d(v) for k, v in coordinates.items()})
+        cutouts = mapops.cutouts(self.__state.maps, centers, angular_size, npix=npix)
 
         yield from zip(lcops.rows(self.__state), cutouts)
 
-    def with_redshift_range(self, z_low: float, z_high: float):
+    def with_redshift_range(self, z_low: float, z_high: float) -> Lightcone:
         """
         Restrict this lightcone to a specific redshift range. Lightcone datasets will
         always contain a column titled "redshift." This function is always operates on
@@ -408,7 +414,7 @@ class Lightcone:
     ) -> Schema:
         return lcops.make_schema(self.__state, path, _min_size, no_stack)
 
-    def bound(self, region: Region, select_by: str | None = None):
+    def bound(self, region: Region, select_by: str | None = None) -> Lightcone:
         """
         Restrict the dataset to some subregion. The subregion will always be evaluated
         in the same units as the current dataset. For example, if the dataset is
@@ -497,7 +503,9 @@ class Lightcone:
         region = oc.make_skybox(p1, p2)
         return self.bound(region)
 
-    def pixel_search(self, pixels: npt.NDArray[np.int_], nside: int = 64):
+    def pixel_search(
+        self, pixels: npt.NDArray[np.integer], nside: int = 64
+    ) -> Lightcone:
         """
         Return the subset of this lightcone that falls within a set of HEALPix pixels.
 
@@ -548,9 +556,13 @@ class Lightcone:
         instead of inserting them as a column
 
         This function is the equivalent of :py:meth:`with_new_columns <opencosmo.Lightcone.with_new_columns>`
-        for cases where the new column is not a simple algebraic combination of existing columns. Unlike
-        :code:`with_new_columns`, this method will evaluate the results immediately and the resulting
-        columns will not change under unit transformations.
+        for cases where the new column is not a simple algebraic combination of existing columns. Because
+        the function is not an algebraic expression, OpenCosmo cannot infer how its output transforms
+        between unit conventions. Inserted columns are always evaluated in the unit convention and
+        unit conversions this dataset has when :code:`evaluate` is called, including after a later :code:`with_units` call
+        or when written to disk. Unitless outputs never change between conventions, and Astropy
+        quantity outputs only convert towards the "physical" convention. See
+        :ref:`Evaluated Columns and Unit Conventions` for details.
 
         The function should take in arguments with the same name as the columns in this dataset that
         are needed for the computation, and should return a dictionary of output values.
@@ -612,7 +624,11 @@ class Lightcone:
             return Lightcone(result)
         return result
 
-    def filter(self, *masks: ColumnMask, mode: str = "global", **kwargs) -> Lightcone:
+    def filter(
+        self,
+        *masks: ColumnMask | CompoundColumnMask,
+        mode: Literal["local", "global"] = "global",
+    ) -> Lightcone:
         """
         Filter the dataset based on some criteria. See :ref:`Querying Based on Column
         Values` for more information.
@@ -640,7 +656,7 @@ class Lightcone:
             not in the dataset, or the  would return zero rows.
 
         """
-        return Lightcone(lcops.filter(self.__state, *masks, mode=mode, **kwargs))
+        return Lightcone(lcops.filter(self.__state, *masks, mode=mode))
 
     def rows(self) -> Generator[dict[str, float | u.Quantity], None, None]:
         """
@@ -658,8 +674,8 @@ class Lightcone:
     def select(
         self,
         *columns: str | Iterable[str],
-        mode: str = "global",
-        **derived_columns: ConstructedColumn,
+        mode: Literal["local", "global"] = "global",
+        **derived_columns: ConstructedColumn | DerivedScalarValue,
     ) -> Lightcone:
         """
 
@@ -738,7 +754,10 @@ class Lightcone:
         return Lightcone(lcops.drop(self.__state, *columns))
 
     def take(
-        self, n: int, at: str = "random", mode: Literal["local", "global"] = "local"
+        self,
+        n: Annotated[int, Ge(0)],
+        at: Literal["start", "end", "random"] = "random",
+        mode: Literal["local", "global"] = "local",
     ) -> Lightcone:
         """
         Create a new dataset from some number of rows from this dataset.
@@ -779,8 +798,11 @@ class Lightcone:
         return Lightcone(lcops.take(self.__state, n, at, mode))
 
     def take_range(
-        self, start: int, end: int, mode: Literal["local", "global"] = "local"
-    ):
+        self,
+        start: Annotated[int, Ge(0)],
+        end: Annotated[int, Ge(0)],
+        mode: Literal["local", "global"] = "local",
+    ) -> Lightcone:
         """
         Create a new lightcone from a row range in this lightcone. We use standard
         indexing conventions, so the rows included will be start -> end - 1. Because
@@ -819,10 +841,12 @@ class Lightcone:
         """
         return Lightcone(lcops.take_range(self.__state, start, end, mode))
 
-    def take_rows(self, rows: DataIndex):
+    def take_rows(self, rows: np.ndarray | DataIndex) -> Lightcone:
         """
         Take the rows of a lightcone specified by the :code:`rows` argument.
-        :code:`rows` should be an array of integers.
+        :code:`rows` should be an array of integers. They may be given in any
+        order but must not repeat. The result keeps this lightcone's row order
+        (its sort order, if sorted), not the order of :code:`rows`.
 
         Parameters
         ----------
@@ -837,7 +861,7 @@ class Lightcone:
         -------
         ValueError:
             If any of the indices is less than 0 or greater than the length of the
-            lightcone.
+            lightcone, or if any index is repeated.
 
         """
         return Lightcone(lcops.take_rows(self.__state, rows))
@@ -846,9 +870,9 @@ class Lightcone:
         self,
         descriptions: str | dict[str, str] | None = None,
         allow_overwrite: bool = False,
-        mode: str = "global",
-        **columns: ConstructedColumn | np.ndarray | u.Quantity,
-    ):
+        mode: Literal["local", "global"] = "global",
+        **new_columns: ConstructedColumn | np.ndarray | u.Quantity,
+    ) -> Lightcone:
         """
         Create a new dataset with additional columns. These new columns can be derived
         from columns already in the dataset, a numpy array, or an Astropy quantity
@@ -869,7 +893,7 @@ class Lightcone:
             expressions are computed when running under MPI. Defaults to
             ``"global"`` (cross-rank); pass ``"local"`` for per-rank scalars.
 
-        ** columns : opencosmo.Column | np.ndarray | u.quantity
+        ** new_columns : opencosmo.Column | np.ndarray | u.quantity
             The new columns
 
         Returns
@@ -882,11 +906,15 @@ class Lightcone:
             descriptions = {}
         return Lightcone(
             lcops.with_new_columns(
-                self.__state, descriptions, allow_overwrite, mode=mode, **columns
+                self.__state,
+                descriptions,
+                allow_overwrite,
+                mode=mode,
+                **new_columns,
             )
         )
 
-    def sort_by(self, column: str | None, invert: bool = False):
+    def sort_by(self, column: str | None, invert: bool = False) -> Lightcone:
         """
         Sort this dataset by the values in a given column. By default sorting is in
         ascending order (least to greatest). Pass invert = True to sort in descending
@@ -924,9 +952,10 @@ class Lightcone:
 
     def with_units(
         self,
-        convention: str | None = None,
-        conversions: dict[u.Unit, u.Unit] | None = None,
-        **columns: u.Unit,
+        convention: Literal["scalefree", "comoving", "physical", "unitless"]
+        | None = None,
+        conversions: dict[u.UnitBase, u.UnitBase] | None = None,
+        **columns: u.UnitBase,
     ) -> Lightcone:
         r"""
         Create a new lightcone from this one with a different unit convention or

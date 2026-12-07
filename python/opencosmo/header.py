@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from copy import copy
-from functools import cache
+from functools import cached_property
 from itertools import chain
 from types import UnionType
 from typing import TYPE_CHECKING, Any
@@ -19,21 +19,31 @@ from opencosmo.dtypes import (
     read_header_attributes,
     write_header_attributes,
 )
-from opencosmo.dtypes.units import apply_units
+from opencosmo.dtypes.units import apply_units_to_model
 from opencosmo.file import broadcast_read, file_reader, file_writer
+from opencosmo.instrument import (
+    make_log_schema,
+    parse_log,
+    read_log,
+    write_log,
+)
+from opencosmo.instrument.instrument import dump_log
 from opencosmo.io.schema import FileEntry, add_metadata, empty_schema
 from opencosmo.io.writer import ColumnCombineStrategy, ColumnWriter
 from opencosmo.spatial.builders import from_model
+from opencosmo.spatial.models import HealpixRegionModel
 from opencosmo.spatial.region import combine
 from opencosmo.units import UnitConvention
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
+    from mpi4py import MPI
     from pydantic import BaseModel
 
+    from opencosmo.instrument.messages import LogEntry
     from opencosmo.io.schema import Schema
-    from opencosmo.mpi import MPI
     from opencosmo.spatial.protocols import Region
 
 HEADER_WRITE_OVERRIDES = {"region_pixels": ColumnCombineStrategy.CONCAT}
@@ -69,12 +79,14 @@ class OpenCosmoHeader:
         optional_origin_parameters: dict[str, BaseModel],
         dtype_parameters: dict[str, BaseModel],
         unit_convention: UnitConvention = UnitConvention.SCALEFREE,
+        log: Sequence[LogEntry] | None = None,
     ):
         self.__file_pars = file_pars
         self.__required_origin_parameters = required_origin_parameters
         self.__optional_origin_parameters = optional_origin_parameters
         self.__dtype_parameters = dtype_parameters
         self.unit_convention = unit_convention
+        self.__log = None if log is None else tuple(log)
 
     def __eq__(self, other):
         return (
@@ -82,23 +94,11 @@ class OpenCosmoHeader:
             and self.__required_origin_parameters == other.__required_origin_parameters
             and self.__optional_origin_parameters == other.__optional_origin_parameters
             and self.__dtype_parameters == other.__dtype_parameters
+            and self.__log == other.__log
         )
 
     def __dir__(self):
         return list(self.parameters.keys()) + list(super().__dir__())
-
-    def __hash__(self):
-        # Create a frozenset of the items in the dictionary
-        # Each item is a tuple of (key, hash of the model)
-        iter_ = chain(
-            {"file": self.__file_pars}.items(),
-            {"unit_convention": self.unit_convention}.items(),
-            self.__required_origin_parameters.items(),
-            self.__optional_origin_parameters.items(),
-            self.__dtype_parameters.items(),
-        )
-        s = frozenset((key, hash(model)) for key, model in iter_)
-        return hash(s)
 
     def with_units(self, convention: UnitConvention | str):
         convention = UnitConvention(convention)
@@ -110,21 +110,10 @@ class OpenCosmoHeader:
             self.__optional_origin_parameters,
             self.__dtype_parameters,
             convention,
+            self.__log,
         )
 
-    @cache  # noqa: B019 — per-instance Header cache; instances are not long-lived
-    def __get_access_table(self):
-        all_models = chain(
-            {"file": self.__file_pars}.values(),
-            self.__required_origin_parameters.values(),
-            self.__optional_origin_parameters.values(),
-            self.__dtype_parameters.values(),
-        )
-        table = get_access_table(all_models, self.unit_convention, self.file.redshift)
-
-        return dict(table)
-
-    @property
+    @cached_property
     def parameters(self):
         """
         Return the parametrs stored in this header as
@@ -147,31 +136,51 @@ class OpenCosmoHeader:
             The parameter blocks associated with this header
 
         """
-        return self.__get_access_table()
+        all_models = chain(
+            {"file": self.__file_pars}.values(),
+            self.__required_origin_parameters.values(),
+            self.__optional_origin_parameters.values(),
+            self.__dtype_parameters.values(),
+        )
+        table = get_access_table(all_models, self.unit_convention, self.file.redshift)
+
+        return dict(table)
 
     def __getattr__(self, key: str):
         if key.startswith("__"):  # avoid infinite recursion when serailizing for MPI
             raise AttributeError(key)
 
-        table = self.__get_access_table()
+        table = self.parameters
         try:
             return table[key]
         except KeyError:
             return object.__getattribute__(self, key)
 
-    def with_region(self, region: Region):
+    def with_region(self, region: Region | None):
         if region is not None:
             region_model = region.into_model()
         else:
             region_model = None
         new_file_pars = self.__file_pars.model_copy(update={"region": region_model})
-        new_header = OpenCosmoHeader(
+        return OpenCosmoHeader(
             new_file_pars,
             self.__required_origin_parameters,
             self.__optional_origin_parameters,
             self.__dtype_parameters,
+            log=self.__log,
         )
-        return new_header
+
+    def append_log(self, log: Sequence[LogEntry] | None) -> OpenCosmoHeader:
+        if self.__log is None and log is None:
+            return self
+        return OpenCosmoHeader(
+            self.__file_pars,
+            self.__required_origin_parameters,
+            self.__optional_origin_parameters,
+            self.__dtype_parameters,
+            self.unit_convention,
+            (*(self.__log or ()), *(log or ())),
+        )
 
     def with_parameter(self, key: str, value: Any):
         """
@@ -190,6 +199,7 @@ class OpenCosmoHeader:
             self.__required_origin_parameters,
             self.__optional_origin_parameters,
             new_dtype_parameters,
+            log=self.__log,
         )
 
     def with_parameters(self, updates: dict[str, Any]):
@@ -216,6 +226,8 @@ class OpenCosmoHeader:
         file_schema = schema.children["file"]
 
         schema.children["file"] = file_schema._replace(updater=combine_header_regions)
+        if self.__log is not None:
+            schema.children["log"] = make_log_schema(self.__log)
 
         return schema
 
@@ -228,6 +240,8 @@ class OpenCosmoHeader:
         )
         for path, data in to_write:
             write_header_attributes(file, path, data)
+        if self.__log is not None:
+            write_log(file, self.__log)
 
     @property
     def file(self) -> FileParameters:
@@ -238,8 +252,23 @@ class OpenCosmoHeader:
         """
         return self.__file_pars
 
-    def to_dict(self) -> dict[str, Any]:
+    @property
+    def log(self) -> tuple[LogEntry, ...] | None:
+        """
+        The operations that produced this data from the original source, in the
+        order they were applied, or ``None`` if no history was recorded.
+        """
+        return self.__log
+
+    def to_dict(self, *, exclude_region_pixels: bool = False) -> dict[str, Any]:
         """Return a JSON-safe representation of this header.
+
+        Parameters
+        ----------
+        exclude_region_pixels : bool, default False
+            Omit the pixels of a HEALPix region from the ``"file"`` block. The
+            result is then only valid for :meth:`from_dict` once the caller has
+            restored ``region_pixels`` in that block.
 
         Notes
         -----
@@ -247,6 +276,12 @@ class OpenCosmoHeader:
         caches). Values are JSON-safe primitives and nested dict/list
         structures.
         """
+        exclude = (
+            {"region": {"pixels"}}
+            if exclude_region_pixels
+            and isinstance(self.__file_pars.region, HealpixRegionModel)
+            else None
+        )
 
         def _model_block(models: dict[str, BaseModel]) -> dict[str, Any]:
             out: dict[str, Any] = {}
@@ -261,13 +296,17 @@ class OpenCosmoHeader:
                 )
             return out
 
+        file_block = json.loads(
+            json.dumps(
+                self.__file_pars.model_dump(
+                    by_alias=True, exclude_none=True, exclude=exclude
+                ),
+                default=_json_default_serializer,
+            )
+        )
+
         return {
-            "file": json.loads(
-                json.dumps(
-                    self.__file_pars.model_dump(by_alias=True, exclude_none=True),
-                    default=_json_default_serializer,
-                )
-            ),
+            "file": file_block,
             "unit_convention": self.unit_convention.value,
             "required_origin_parameters": _model_block(
                 self.__required_origin_parameters
@@ -276,6 +315,7 @@ class OpenCosmoHeader:
                 self.__optional_origin_parameters
             ),
             "dtype_parameters": _model_block(self.__dtype_parameters),
+            "log": None if self.__log is None else dump_log(self.__log),
         }
 
     @classmethod
@@ -389,12 +429,14 @@ class OpenCosmoHeader:
             else:
                 dtype_parameters[key] = model_type.model_validate(payload)
 
+        raw_log = data.get("log")
         return cls(
             file_pars,
             required_origin_parameters,
             optional_origin_parameters,
             dtype_parameters,
             unit_convention,
+            None if raw_log is None else parse_log(raw_log),
         )
 
 
@@ -430,12 +472,14 @@ def get_access_table(all_models, unit_convention, redshift):
         for i, m in enumerate(all_models)
         if getattr(m, "ACCESS_PATH", None) == "cosmology"
     ]
-    if len(cosmology_pars) == 1:
-        table["cosmology"] = all_models[cosmology_pars[0]].ACCESS_TRANSFORMATION()
-
+    if len(cosmology_pars) != 1:
+        raise ValueError(
+            f"A header must contain exactly one cosmology block, found {len(cosmology_pars)}"
+        )
+    cosmology = all_models[cosmology_pars[0]].ACCESS_TRANSFORMATION()
+    table["cosmology"] = cosmology
     del all_models[cosmology_pars[0]]
 
-    cosmology = table.get("cosmology")
     scale_factor = None
     if redshift is not None:
         scale_factor = cosmology.scale_factor(redshift)
@@ -462,7 +506,7 @@ def get_access_table(all_models, unit_convention, redshift):
         else:
             data = model
 
-        table[model.ACCESS_PATH] |= apply_units(
+        table[model.ACCESS_PATH] |= apply_units_to_model(
             data,
             type(model),
             cosmology,
@@ -473,9 +517,7 @@ def get_access_table(all_models, unit_convention, redshift):
     return dict(table)
 
 
-@broadcast_read
-@file_reader
-def read_header(
+def read_header_undecorated(
     file: h5py.File | h5py.Group,
     unit_convention: UnitConvention = UnitConvention.COMOVING,
 ) -> OpenCosmoHeader:
@@ -525,13 +567,17 @@ def read_header(
         optional_origin_params,
         required_dtype_params | optional_dtype_params,
         unit_convention,
+        read_log(file),
     )
     return h
 
 
+read_header = broadcast_read(file_reader(read_header_undecorated))
+
+
 def read_parameter_groups(
     file: h5py.File | h5py.Group,
-    parameter_groups: dict[str, dict[str, type[BaseModel]]],
+    parameter_groups: Mapping[str, Mapping[str, type[BaseModel] | UnionType]],
     additional_required: tuple | None = None,
 ):
     """
@@ -556,12 +602,11 @@ def read_parameter_groups(
     optional_output = {}
     optional = parameter_groups.get("optional", {})
     for path, model in optional.items():
-        if isinstance(origin, UnionType):
-            read_fn = load_union_model
-        else:
-            read_fn = read_header_attributes
         try:
-            optional_output[path] = read_fn(file, path, model)
+            if isinstance(model, UnionType):
+                optional_output[path] = load_union_model(file, path, model)
+            else:
+                optional_output[path] = read_header_attributes(file, path, model)
         except (ValidationError, KeyError):
             if path not in additional_required:
                 continue
@@ -592,7 +637,7 @@ def combine_header_regions(schema: Schema, comm: MPI.Comm | None) -> Schema:
     metadata = schema.attributes | {
         name: col.get_data() for name, col in schema.columns.items()
     }
-    pars = FileParameters(**metadata)  # type: ignore
+    pars = FileParameters.model_validate(metadata)
     if pars.region is None:
         return schema
 

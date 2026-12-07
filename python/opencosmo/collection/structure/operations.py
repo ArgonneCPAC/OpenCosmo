@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from inspect import signature
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, cast
 from warnings import warn
 
 import numpy as np
@@ -28,8 +28,10 @@ from opencosmo.column.select import do_multi_dataset_drops, do_multi_dataset_sel
 from opencosmo.dataset import operations as dsops
 from opencosmo.dataset.formats import to_numpy_dict, verify_format
 from opencosmo.dataset.state import DatasetState
+from opencosmo.index import into_array
 from opencosmo.io.schema import FileEntry
 from opencosmo.io.schema import make_schema as make_collection_schema
+from opencosmo.mpi import get_comm_world
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Mapping
@@ -39,7 +41,11 @@ if TYPE_CHECKING:
     import numpy.typing as npt
 
     from opencosmo.collection.structure.state import Source, StructureChild
-    from opencosmo.column.column import ColumnMask, ConstructedColumn
+    from opencosmo.column.column import (
+        ColumnMask,
+        CompoundColumnMask,
+        ConstructedColumn,
+    )
     from opencosmo.index import DataIndex
     from opencosmo.io.iopen import DatasetTarget
     from opencosmo.io.schema import Schema
@@ -71,9 +77,9 @@ def require_lightcone(state: StructureState, method: str) -> LightconeState:
 
 def filter(
     state: StructureState,
-    *masks: ColumnMask,
+    *masks: ColumnMask | CompoundColumnMask,
     on_galaxies: bool = False,
-    mode: str = "global",
+    mode: Literal["local", "global"] = "global",
 ) -> StructureState:
     if not masks:
         return state
@@ -90,9 +96,13 @@ def filter(
     filtered = __source_op(galaxies, "filter")(galaxies, *masks, mode=mode)
     matching = __source_op(galaxies, "select")(filtered, "fof_halo_tag")
     tags = __source_op(galaxies, "get_data")(matching, "astropy", True)
-    new_source = __source_op(state.source, "filter")(
-        state.source, col("fof_halo_tag").isin(tags)
-    )
+    tag_mask = col("fof_halo_tag").isin(tags)
+    # Not recorded: the tags are rank-local, and the user's masks apply to the
+    # galaxies rather than the source
+    if isinstance(state.source, DatasetState):
+        new_source = dsops.filter(state.source, tag_mask, log=False)
+    else:
+        new_source = lcops.filter(state.source, tag_mask)
     return __with_source_rows(state, new_source)
 
 
@@ -108,21 +118,55 @@ def sort_by(state: StructureState, column: str, invert: bool = False) -> Structu
     return __with_source_rows(state, new_source)
 
 
-def take(state: StructureState, n: int, at: str, mode: str) -> StructureState:
+def take(
+    state: StructureState, n: int, at: str, mode: Literal["local", "global"]
+) -> StructureState:
     new_source = __source_op(state.source, "take")(state.source, n, at, mode)
     return __with_source_rows(state, new_source)
 
 
 def take_range(
-    state: StructureState, start: int, end: int, mode: str
+    state: StructureState, start: int, end: int, mode: Literal["local", "global"]
 ) -> StructureState:
     new_source = __source_op(state.source, "take_range")(state.source, start, end, mode)
     return __with_source_rows(state, new_source)
 
 
-def take_rows(state: StructureState, rows: DataIndex) -> StructureState:
-    new_source = __source_op(state.source, "take_rows")(state.source, rows)
+def take_rows(
+    state: StructureState, rows: DataIndex, log: bool = True
+) -> StructureState:
+    if isinstance(state.source, DatasetState):
+        new_source: Source = dsops.take_rows(state.source, rows, log=log)
+    else:
+        new_source = lcops.take_rows(state.source, rows)
     return __with_source_rows(state, new_source)
+
+
+def reorder(state: StructureState, rows: DataIndex) -> StructureState:
+    """
+    Reorder the dataset source by ``rows``, kept in the order given and with
+    repeats. ``IndexUpdate`` hooks do not fire. Internal only.
+    """
+    if not isinstance(state.source, DatasetState):
+        raise TypeError("Reordering is not available for lightcone sources")
+    return __with_source_rows(state, dsops.reorder(state.source, rows))
+
+
+def redistribute(state: StructureState, rows: DataIndex) -> StructureState:
+    """MPI: move the source to the global raw ``rows``, bringing its children."""
+    if not isinstance(state.source, DatasetState):
+        raise TypeError("Redistribution is not available for lightcone sources")
+    source = dsops.redistribute(state.source, rows)
+    linked: dict[str, StructureChild] = {}
+    for name in sorted(state.children):
+        child = state.children[name]
+        child_rows = into_array(links.resolve_index(state.match_sets, source, name)[()])
+        if isinstance(child, StructureState):
+            linked[name] = redistribute(child, child_rows)
+        else:
+            assert isinstance(child, DatasetState)
+            linked[name] = dsops.redistribute(child, child_rows)
+    return replace(state, source=source, linked=linked, linked_source=None)
 
 
 def with_redshift_range(
@@ -133,10 +177,12 @@ def with_redshift_range(
 
 
 def pixel_search(
-    state: StructureState, pixels: npt.NDArray[np.int_], nside: int
+    state: StructureState, pixels: npt.NDArray[np.integer], nside: int
 ) -> StructureState:
     source = require_lightcone(state, "pixel_search")
-    return __with_source_rows(state, lcops.pixel_search(source, pixels, nside))
+    return __with_source_rows(
+        state, lcops.pixel_search(source, cast("npt.NDArray[np.int_]", pixels), nside)
+    )
 
 
 def get_pixels(state: StructureState, nside: int) -> np.ndarray:
@@ -149,9 +195,22 @@ def get_pixels(state: StructureState, nside: int) -> np.ndarray:
 def select(
     state: StructureState,
     *select_args: str | Iterable[str],
-    mode: str = "global",
+    mode: Literal["local", "global"] = "global",
     **select_kwargs: Any,
 ) -> StructureState:
+    return select_with(state, select_args, select_kwargs, mode)
+
+
+def select_with(
+    state: StructureState,
+    select_args: tuple[str | Iterable[str], ...],
+    select_kwargs: Mapping[str, Any],
+    mode: Literal["local", "global"] = "global",
+) -> StructureState:
+    """
+    Mapping form of :py:func:`select`. Keys of ``select_kwargs`` are dataset or
+    derived-column names, so they cannot collide with ``mode``.
+    """
     if not select_kwargs and not select_args:
         return state
 
@@ -198,7 +257,7 @@ def select(
                 raise TypeError(
                     "When working with nested structure collections, the argument should be a dictionary!"
                 )
-            new_linked[dataset] = select(child, mode=mode, **arg)
+            new_linked[dataset] = select_with(child, (), arg, mode)
         else:
             new_linked[dataset] = __source_op(child, "select")(
                 child, arg, mode=mode, **kwargs
@@ -252,9 +311,26 @@ def with_new_columns(
     dataset: str,
     descriptions: str | dict[str, str] | None = None,
     allow_overwrite: bool = False,
-    mode: str = "global",
+    mode: Literal["local", "global"] = "global",
     **new_columns: ConstructedColumn | np.ndarray,
 ) -> StructureState:
+    return add_new_columns(
+        state, dataset, new_columns, descriptions, allow_overwrite, mode
+    )
+
+
+def add_new_columns(
+    state: StructureState,
+    dataset: str,
+    new_columns: Mapping[str, ConstructedColumn | np.ndarray],
+    descriptions: str | dict[str, str] | None = None,
+    allow_overwrite: bool = False,
+    mode: Literal["local", "global"] = "global",
+) -> StructureState:
+    """
+    Mapping form of :py:func:`with_new_columns`. Column names are data here, so
+    they cannot collide with the option parameters.
+    """
     if descriptions is None:
         descriptions = {}
     if any(isinstance(c, DerivedScalarValue) for c in new_columns.values()):
@@ -270,22 +346,28 @@ def with_new_columns(
         nested = resolved.linked[collection_name]
         if not isinstance(nested, StructureState):
             raise ValueError(f"{collection_name} is not a collection!")
-        new_nested = with_new_columns(
+        new_nested = add_new_columns(
             nested,
             ".".join(path[1:]),
+            new_columns,
             descriptions=descriptions,
             allow_overwrite=allow_overwrite,
             mode=mode,
-            **new_columns,
         )
         return replace(
             resolved, linked={**resolved.linked, collection_name: new_nested}
         )
 
     if dataset == state.dtype:
-        new_source = __source_op(state.source, "with_new_columns")(
-            state.source, descriptions, allow_overwrite, mode=mode, **new_columns
-        )
+        new_source: Source
+        if isinstance(state.source, DatasetState):
+            new_source = dsops.add_new_columns(
+                state.source, new_columns, descriptions, allow_overwrite, mode
+            )
+        else:
+            new_source = lcops.add_new_columns(
+                state.source, new_columns, descriptions, allow_overwrite, mode
+            )
         return replace(state, source=new_source)
     elif dataset not in state.linked:
         raise ValueError(f"Dataset {dataset} not found in this collection!")
@@ -295,8 +377,8 @@ def with_new_columns(
     if not isinstance(child, DatasetState):
         raise TypeError(f"{dataset} is not a dataset!")
 
-    new_child = dsops.with_new_columns(
-        child, descriptions, allow_overwrite, mode=mode, **new_columns
+    new_child = dsops.add_new_columns(
+        child, new_columns, descriptions, allow_overwrite, mode
     )
     in_memory = {
         name for name, column in new_columns.items() if isinstance(column, np.ndarray)
@@ -314,7 +396,7 @@ def with_new_columns(
 def with_units(
     state: StructureState,
     convention: str | None = None,
-    conversions: dict[u.Unit, u.Unit] | None = None,
+    conversions: dict[u.UnitBase, u.UnitBase] | None = None,
     **dataset_conversions: dict,
 ) -> StructureState:
     if conversions is None:
@@ -488,9 +570,22 @@ def evaluate(
     keys = public_keys(state)
     required_datasets = set(signature(func).parameters).intersection(keys)
     if not required_datasets and dataset is None:
-        raise ValueError(
-            "If your function does not take dataset names as arguments, you must specify which dataset you want to evaluate on!"
+        # Case 4: the function takes column names. Infer their datasets and
+        # insert into the source, as in case 1.
+        leaves = leaf_datasets(state)
+        columns = sevaluate.resolve_column_arguments(
+            func,
+            {path: leaf.columns for path, leaf in leaves.items()},
+            evaluate_kwargs,
         )
+        if not columns:
+            raise ValueError(
+                "Your function must take the names of datasets or columns in this collection as arguments, or you must specify which dataset you want to evaluate on!"
+            )
+        output = sevaluate.visit_structure_by_columns(
+            func, state, columns, format, evaluate_kwargs, insert
+        )
+        return __insert_output(state, output, None, insert, allow_overwrite)
 
     if dataset is not None and not required_datasets:
         # Case 2
@@ -529,14 +624,56 @@ def evaluate(
         evaluate_kwargs=evaluate_kwargs,
         insert=insert,
     )
-    if not insert or output is None:
+    return __insert_output(state, output, dataset, insert, allow_overwrite)
+
+
+def __insert_output(
+    state: StructureState,
+    output: dict[str, Any] | None,
+    dataset: str | None,
+    insert: bool,
+    allow_overwrite: bool,
+) -> StructureState | dict[str, Any] | None:
+    if not insert:
         return output
-    return with_new_columns(
+    columns = __with_peer_columns(None if output is None else to_numpy_dict(output))
+    if columns is None:
+        return None
+    return add_new_columns(
         state,
         dataset if dataset is not None else state.dtype,
+        columns,
         allow_overwrite=allow_overwrite,
-        **to_numpy_dict(output),  # type: ignore[arg-type]
     )
+
+
+def __with_peer_columns(
+    columns: dict[str, np.ndarray] | None,
+) -> dict[str, np.ndarray] | None:
+    """
+    A rank with no structures produces no output. Under MPI, give it empty
+    columns matching the ones produced on the other ranks so every rank
+    inserts the same columns. Must be called on every rank.
+    """
+    comm = get_comm_world()
+    if comm is None:
+        return columns
+    layout = (
+        None
+        if columns is None
+        else {
+            name: (values.dtype, values.shape[1:], getattr(values, "unit", None))
+            for name, values in sorted(columns.items())
+        }
+    )
+    peer_layouts = [peer for peer in comm.allgather(layout) if peer is not None]
+    if columns is not None or not peer_layouts:
+        return columns
+    empty_columns: dict[str, np.ndarray] = {}
+    for name, (dtype, shape, unit) in peer_layouts[0].items():
+        empty = np.empty((0, *shape), dtype=dtype)
+        empty_columns[name] = empty if unit is None else empty * unit
+    return empty_columns
 
 
 def evaluate_on_dataset(
@@ -633,26 +770,31 @@ def open_state(
     )
 
 
-def make_schema(state: StructureState, path: str) -> Schema:
+def make_schema(state: StructureState, path: str, canonical: bool = True) -> Schema:
     """
-    Schema for writing a structure collection. Linked children are restored to
-    the source's file order, and the source carries the link columns.
+    Schema for writing a structure collection. The source is written in
+    ascending raw-row order unless ``canonical`` is False, linked children
+    follow the source's output order, and the source carries the link columns.
     """
     no_stack = isinstance(state.source, LightconeState)
     children: dict[str, Schema] = {}
 
     # Every rank builds the source schema, even when empty, to stay in lockstep
     # with the collectives inside it.
-    source_schema = child_schema(state.source, f"{path}/{state.dtype}", no_stack)
+    source_schema = child_schema(
+        state.source, source_path(state, path), no_stack, canonical
+    )
     if len(state.source) > 0:
-        source_schema = links.link_schema(state.match_sets, state.source, source_schema)
+        source_schema = links.link_schema(
+            state.match_sets, state.source, source_schema, canonical
+        )
         children[state.dtype] = sio.rebuild_data_linked(source_schema)
 
-    resorted = links.resort(state.match_sets, state.source, state.children)
+    resorted = links.resort(state.match_sets, state.source, state.children, canonical)
     for name in sorted(resorted):
         child = resorted[name]
         write_name = "galaxy_properties" if name == "galaxies" else name
-        schema = child_schema(child, f"{path}/{write_name}", no_stack)
+        schema = child_schema(child, f"{path}/{write_name}", no_stack, False)
         if not isinstance(child, StructureState):
             children[write_name] = schema
             continue
@@ -665,6 +807,11 @@ def make_schema(state: StructureState, path: str) -> Schema:
     return make_collection_schema(
         path.split("/")[-1], FileEntry.STRUCTURE_COLLECTION, children=children
     )
+
+
+def source_path(state: StructureState, path: str) -> str:
+    """Where ``make_schema`` writes the source of a structure written at ``path``."""
+    return f"{path}/{state.dtype}"
 
 
 def leaf_datasets(
@@ -755,9 +902,13 @@ def __cache_collected(
 __MIN_LIGHTCONE_DATASET_SIZE = 100_000
 
 
-def child_schema(child: StructureChild, path: str, no_stack: bool) -> Schema:
+def child_schema(
+    child: StructureChild, path: str, no_stack: bool, canonical: bool = True
+) -> Schema:
     if isinstance(child, DatasetState):
-        return dsops.make_schema(child, path)
+        return dsops.make_schema(child, path, canonical)
     if isinstance(child, LightconeState):
-        return lcops.make_schema(child, path, __MIN_LIGHTCONE_DATASET_SIZE, no_stack)
-    return make_schema(child, path)
+        return lcops.make_schema(
+            child, path, __MIN_LIGHTCONE_DATASET_SIZE, no_stack, canonical
+        )
+    return make_schema(child, path, canonical)

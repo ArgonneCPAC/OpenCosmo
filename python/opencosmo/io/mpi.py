@@ -12,15 +12,18 @@ from opencosmo.io.schema import FileEntry, Schema, make_schema
 from opencosmo.io.verify import schema_data_length, verify_structure
 from opencosmo.io.writer import ColumnCombineStrategy, ColumnWriter
 from opencosmo.mpi import (
-    MPI,
+    abort_on_error,
     get_all_entries,
     get_comm_world,
+    get_mpi,
     get_subcom,
     sum_scatter,
 )
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mpi4py import MPI as _MPI
 
     from opencosmo.io.schema import Schema
 
@@ -79,7 +82,7 @@ class CombineState(Enum):
     INVALID = 3
 
 
-def write_parallel(file: Path, file_schema: Schema, compress: bool):
+def write_parallel(file: Path, file_schema: Schema, compress: bool) -> None:
     """
     Main entry point for writing data in parallel. Proceeds
     in three steps:
@@ -91,26 +94,52 @@ def write_parallel(file: Path, file_schema: Schema, compress: bool):
     comm = get_comm_world()
     if comm is None:
         raise ValueError("Got a null comm!")
-    paths = set(comm.allgather(file))
+    has_data = __validate_parallel_write(file, file_schema, comm)
+    with abort_on_error(comm):
+        return __do_parallel_write(file, file_schema, compress, comm, has_data)
+
+
+def __validate_parallel_write(
+    file: Path, file_schema: Schema, comm: _MPI.Comm
+) -> list[int]:
+    with abort_on_error(comm):
+        paths = set(comm.allgather(file))
     if len(paths) != 1:
         raise ValueError("Different ranks recieved a different path to output to!")
 
-    if schema_data_length(file_schema) == 0:
-        results = comm.allgather(CombineState.ZERO_LENGTH)
-    else:
-        try:
-            verify_structure(file_schema)  # Tier 1: structural correctness
-            # Tier 2: does this rank actually contribute any rows?
-            results = comm.allgather(CombineState.VALID)
-        except ValueError:
-            results = comm.allgather(CombineState.INVALID)
-            raise
+    validation_error: ValueError | None = None
+    with abort_on_error(comm):
+        if schema_data_length(file_schema) == 0:
+            state = CombineState.ZERO_LENGTH
+        else:
+            try:
+                verify_structure(file_schema)
+                state = CombineState.VALID
+            except ValueError as error:
+                validation_error = error
+                state = CombineState.INVALID
+        results = comm.allgather(state)
+
+    # These failures are known to every rank and can safely propagate normally.
     if any(rs == CombineState.INVALID for rs in results):
+        if validation_error is not None:
+            raise validation_error
         raise ValueError("One or more ranks recieved invalid schemas!")
     has_data = [i for i, state in enumerate(results) if state == CombineState.VALID]
     if len(has_data) == 0:
         raise ValueError("No ranks have any data to write!")
+    return has_data
 
+
+def __do_parallel_write(
+    file: Path,
+    file_schema: Schema,
+    compress: bool,
+    comm: _MPI.Comm,
+    has_data: list[int],
+) -> None:
+    MPI = get_mpi()
+    assert MPI is not None
     group = comm.Get_group()
     new_group = group.Incl(has_data)
     new_comm = comm.Create(new_group)
@@ -127,24 +156,28 @@ def write_parallel(file: Path, file_schema: Schema, compress: bool):
             __allocate(file_schema, f, new_comm, compress)
     else:
         __allocate(file_schema, None, new_comm, compress)
-    try:
-        with h5py.File(file, "a", driver="mpio", comm=new_comm) as f:
+    if h5py.get_config().mpi:
+        with (
+            h5py.File(file, "a", driver="mpio", comm=new_comm) as f,
+            abort_on_error(comm),
+        ):
             __write_parallel(file_schema, f, offsets, new_comm)
-
-    except ValueError:  # parallell hdf5 not available
+    else:
         schema = __replace_writers_with_updates(file_schema, new_comm)
         __write_serial(schema, file, offsets, new_comm)
     cleanup_mpi(comm, new_comm, new_group)
 
 
-def cleanup_mpi(comm_world: MPI.Comm, comm_write: MPI.Comm, group_write: MPI.Group):
+def cleanup_mpi(comm_world: _MPI.Comm, comm_write: _MPI.Comm, group_write: _MPI.Group):
+    MPI = get_mpi()
+    assert MPI is not None
     comm_world.Barrier()
     if comm_write != MPI.COMM_NULL:
         comm_write.Free()
     group_write.Free()
 
 
-def sync_schemas(schema: Schema, comm: MPI.Comm) -> Schema:
+def sync_schemas(schema: Schema, comm: _MPI.Comm) -> Schema:
     from opencosmo.collection.simulation.io import resort_simulation_collection_mpi
 
     schema = update_and_verify_schemas(schema, comm)
@@ -153,7 +186,7 @@ def sync_schemas(schema: Schema, comm: MPI.Comm) -> Schema:
     return schema
 
 
-def __verify_structure_collective(schema: Schema, comm: MPI.Comm) -> None:
+def __verify_structure_collective(schema: Schema, comm: _MPI.Comm) -> None:
     """Validate final schemas without allowing one rank to skip a collective."""
     try:
         verify_structure(schema)
@@ -166,7 +199,7 @@ def __verify_structure_collective(schema: Schema, comm: MPI.Comm) -> None:
         raise ValueError(invalid_message)
 
 
-def update_and_verify_schemas(schema: Schema, comm: MPI.Comm) -> Schema:
+def update_and_verify_schemas(schema: Schema, comm: _MPI.Comm) -> Schema:
     """
     By this stage, we know that all the ranks that are participating have a valid
     file schema. We now need to verify that they can be made consistent across ranks.
@@ -177,6 +210,8 @@ def update_and_verify_schemas(schema: Schema, comm: MPI.Comm) -> Schema:
 
     """
 
+    MPI = get_mpi()
+    assert MPI is not None
     file_types = set(comm.allgather(schema.type))
     if len(file_types) > 1:
         raise ValueError(
@@ -209,7 +244,7 @@ def update_and_verify_schemas(schema: Schema, comm: MPI.Comm) -> Schema:
     return schema
 
 
-def verify_columns(columns: dict[str, ColumnWriter], comm: MPI.Comm):
+def verify_columns(columns: dict[str, ColumnWriter], comm: _MPI.Comm):
     """
     Verify a group of columns in a schema. Note, the single-threaded verification
     process already ensures that all columns in the data group have the same
@@ -255,7 +290,7 @@ def verify_columns(columns: dict[str, ColumnWriter], comm: MPI.Comm):
             raise ValueError("Metadata was not consistent across ranks!")
 
 
-def sync_attributes(metadata: dict[str, Any], group_name: str, comm: MPI.Comm):
+def sync_attributes(metadata: dict[str, Any], group_name: str, comm: _MPI.Comm):
     all_metadata = comm.allgather(metadata)
 
     for md in all_metadata[1:]:
@@ -270,7 +305,7 @@ def __write_parallel(
     schema: Schema,
     group: h5py.File | h5py.Group,
     offsets: dict,
-    comm: MPI.Comm | None,
+    comm: _MPI.Comm | None,
 ):
     """
     Used with both the parallel and serial version, though the later passes through
@@ -283,7 +318,7 @@ def __write_parallel(
         __write_parallel(child_schema, group[cn], offsets, comm)
 
 
-def __write_serial(schema: Schema, file_path: Path, offsets: dict, comm: MPI.Comm):
+def __write_serial(schema: Schema, file_path: Path, offsets: dict, comm: _MPI.Comm):
     """
     We do NOT have parallel hdf5, so we have to write one rank at a time.
     """
@@ -295,13 +330,15 @@ def __write_serial(schema: Schema, file_path: Path, offsets: dict, comm: MPI.Com
         comm.Barrier()
 
 
-def __replace_writers_with_updates(schema: Schema, comm: MPI.Comm):
+def __replace_writers_with_updates(schema: Schema, comm: _MPI.Comm):
     """
     For columns that require updates, compute the update and replace. The most common form
     of updated is "start/size" indexes, since "start" must be updated consistently across
     ranks.
 
     """
+    MPI = get_mpi()
+    assert MPI is not None
     for cn, colwriter in get_all_entries(schema.columns, comm):
         participating = comm.allgather(colwriter is not None)
         if all(participating):
@@ -348,7 +385,7 @@ def __replace_writers_with_updates(schema: Schema, comm: MPI.Comm):
     return schema
 
 
-def __get_all_offsets(schema: Schema, comm: MPI.Comm, name: str):
+def __get_all_offsets(schema: Schema, comm: _MPI.Comm, name: str):
     """
     Get the rank-wise offset for every column.
     """
@@ -368,7 +405,10 @@ def __get_all_offsets(schema: Schema, comm: MPI.Comm, name: str):
 
 
 def __allocate(
-    schema: Schema, group: h5py.File | h5py.Group | None, comm: MPI.Comm, compress: bool
+    schema: Schema,
+    group: h5py.File | h5py.Group | None,
+    comm: _MPI.Comm,
+    compress: bool,
 ):
     """
     Allocate the file.
@@ -385,7 +425,7 @@ def __allocate(
         __allocate(child_schema, new_group, comm, compress)
 
 
-def get_column_allocation_metadata(column: ColumnWriter | None, comm: MPI.Comm):
+def get_column_allocation_metadata(column: ColumnWriter | None, comm: _MPI.Comm):
     """
     Determine how to allocate the column. The most important thing this does is
     determine the overal shape. Keep in mind we have already done verification
@@ -413,11 +453,14 @@ def get_column_allocation_metadata(column: ColumnWriter | None, comm: MPI.Comm):
     return shape, all_dtypes[0], all_meta[0][2]
 
 
-def get_column_offset(column: ColumnWriter | None, comm: MPI.Comm):
+def get_column_offset(column: ColumnWriter | None, comm: _MPI.Comm):
     """
     Determine the offset for a given column on this rank.
     """
-    if column is None or column.combine_strategy == ColumnCombineStrategy.SUM:
+    if column is None or column.combine_strategy in (
+        ColumnCombineStrategy.SUM,
+        ColumnCombineStrategy.EXACT,
+    ):
         length = 0
     else:
         length = len(column)
@@ -427,7 +470,7 @@ def get_column_offset(column: ColumnWriter | None, comm: MPI.Comm):
 
 
 def __write_metadata(
-    schema: Schema, group: h5py.File | h5py.Group | None, comm: MPI.Comm
+    schema: Schema, group: h5py.File | h5py.Group | None, comm: _MPI.Comm
 ):
     """
     Write metadata-only groups.
@@ -448,7 +491,7 @@ def __allocate_column(
     name: str,
     column_writer: ColumnWriter | None,
     group: h5py.Group | h5py.File | None,
-    comm: MPI.Comm,
+    comm: _MPI.Comm,
     compress: bool,
 ) -> h5py.Dataset | None:
     """
@@ -476,7 +519,7 @@ def __write_columns(
     schema: Schema,
     group: h5py.File | h5py.Group,
     offsets: dict,
-    comm: MPI.Comm | None,
+    comm: _MPI.Comm | None,
 ):
     for cn, writer in get_all_entries(schema.columns, comm):
         ds = group[cn]
@@ -493,25 +536,29 @@ def __write_column_serial(writer, offset, ds):
         case ColumnCombineStrategy.SUM:
             data += ds[:]
             ds[:] = data
+        case ColumnCombineStrategy.EXACT:
+            # Identical on every rank, so rewriting it on each turn is harmless
+            ds[:] = data
 
 
 def __write_column(
     writer: ColumnWriter | None,
     ds: h5py.Dataset,
     offset: int,
-    write_comm: MPI.Comm | None,
+    write_comm: _MPI.Comm | None,
 ):
     if write_comm is None:
         return __write_column_serial(writer, offset, ds)
 
+    MPI = get_mpi()
+    assert MPI is not None
     strategy = None if writer is None else writer.combine_strategy
     strategies = list(
         filter(lambda strat: strat is not None, write_comm.allgather(strategy))
     )
     strategy = strategies[0]
-    data_comm, new_group = get_subcom(
-        write_comm.allgather(writer is not None), write_comm
-    )
+    has_writer = write_comm.allgather(writer is not None)
+    data_comm, new_group = get_subcom(has_writer, write_comm)
 
     data: np.ndarray | None
     match strategy:
@@ -529,8 +576,11 @@ def __write_column(
                 data = writer.get_data(data_comm)
             data, offset = sum_scatter(data, write_comm)
 
-        case _:
-            data = None
+        case ColumnCombineStrategy.EXACT:
+            # Every rank holds the same values, so only the first holder writes
+            data = None if writer is None else writer.get_data(data_comm)
+            if write_comm.Get_rank() != has_writer.index(True):
+                data = None
 
     if data is None or len(data) == 0:
         shape = (0,) + ds.shape[1:]

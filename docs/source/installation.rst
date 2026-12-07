@@ -36,6 +36,20 @@ If you are interested in the tools in the :doc:`analysis <analysis>` module, the
    opencosmo install haloviz
 
 
+Installing the Agent Skill
+--------------------------
+
+OpenCosmo ships a skill that teaches coding agents how to use the library. Install it with:
+
+.. code-block:: bash
+
+   opencosmo install-skill <agent>
+
+where :code:`<agent>` is one of :code:`claude`, :code:`codex`, :code:`opencode`, or :code:`pi`. By default the skill is installed globally, into :code:`~/.claude/skills/` for Claude Code and :code:`~/.agents/skills/` for the others. Pass :code:`--local` to install it into the corresponding folder of the current directory (:code:`.claude/skills/` or :code:`.agents/skills/`) instead.
+
+The command downloads the skill from the GitHub release matching your installed version of :code:`opencosmo`, so it requires network access and version 1.5.0 or later. Re-run it after upgrading :code:`opencosmo` to keep the skill in sync with the library; the new version replaces the old one.
+
+
 Installing with MPI Support
 ---------------------------
 

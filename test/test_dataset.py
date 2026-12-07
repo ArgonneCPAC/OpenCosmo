@@ -4,6 +4,7 @@ import astropy.units as u
 import numpy as np
 import opencosmo as oc
 import pytest
+from astropy.cosmology import units as cu
 from opencosmo.dataset import operations as dsops
 from opencosmo.io.discover import discover_file
 from opencosmo.io.io import open_state
@@ -674,6 +675,7 @@ def test_write_after_filter(input_path, tmp_path):
         data = ds.get_data()
 
     with oc.open(tmp_path / "haloproperties.hdf5") as new_ds:
+        print(new_ds.header.file)
         filtered_data = new_ds.get_data()
         for col in filtered_data.columns:
             assert np.all(filtered_data[col] == data[col])
@@ -928,6 +930,43 @@ def test_with_new_columns_overwrite(input_path):
     assert np.all(np.isclose(overwritten, np.log10(original)))
 
 
+def test_sibling_derived_columns_do_not_share_cache(input_path):
+    ds = oc.open(input_path).take(100)
+    mass = ds.select("fof_halo_mass").get_data("numpy")
+
+    doubled = ds.with_new_columns(scaled=oc.col("fof_halo_mass") * 2)
+    tripled = ds.with_new_columns(scaled=oc.col("fof_halo_mass") * 3)
+
+    assert np.allclose(doubled.select("scaled").get_data("numpy"), mass * 2)
+    assert np.allclose(tripled.select("scaled").get_data("numpy"), mass * 3)
+
+
+def test_sibling_in_memory_columns_do_not_share_cache(input_path):
+    ds = oc.open(input_path).take(100)
+    values = np.arange(len(ds), dtype=float)
+
+    first = ds.with_new_columns(extra=values).with_new_columns(
+        scaled=oc.col("extra") * 2
+    )
+    second = ds.with_new_columns(extra=values + 1).with_new_columns(
+        scaled=oc.col("extra") * 2
+    )
+
+    assert np.allclose(first.select("scaled").get_data("numpy"), values * 2)
+    assert np.allclose(second.select("scaled").get_data("numpy"), (values + 1) * 2)
+
+
+def test_readd_dropped_in_memory_column(input_path):
+    ds = oc.open(input_path).take(100)
+    values = np.arange(len(ds), dtype=float)
+
+    ds = ds.with_new_columns(extra=values)
+    ds.select("extra").get_data("numpy")
+    ds = ds.drop("extra").with_new_columns(extra=values + 1)
+
+    assert np.allclose(ds.select("extra").get_data("numpy"), values + 1)
+
+
 def test_evaluate_overwrite(input_path):
     ds = oc.open(input_path)
 
@@ -947,3 +986,118 @@ def test_evaluate_overwrite(input_path):
     assert np.all(
         np.isclose(overwritten, data["fof_halo_mass"] * data["fof_halo_com_vx"])
     )
+
+
+def __bound_tags(state, region, snap=False):
+    bounded = dsops.bound(state, region, None, snap=snap)
+    data = dsops.get_data(
+        dsops.select(bounded, "fof_halo_tag"), "numpy", wrap_single=True
+    )
+    return bounded, np.sort(data["fof_halo_tag"])
+
+
+@pytest.mark.parametrize("snap", [False, True])
+def test_bound_after_sort(input_path, snap):
+    state = open_state(input_path)
+    region = oc.make_box((10, 10, 10), (60, 60, 60))
+    _, expected = __bound_tags(state, region, snap)
+    assert len(expected) > 0
+
+    sorted_state = dsops.sort_by(state, "fof_halo_mass", False)
+    bounded, found = __bound_tags(sorted_state, region, snap)
+    np.testing.assert_array_equal(found, expected)
+
+    assert bounded.sort_key == sorted_state.sort_key
+    mass = dsops.get_data(
+        dsops.select(bounded, "fof_halo_mass"), "numpy", wrap_single=True
+    )
+    assert np.all(np.diff(mass["fof_halo_mass"]) >= 0)
+
+
+@pytest.mark.parametrize("snap", [False, True])
+def test_bound_after_unordered_take_rows(input_path, snap):
+    state = open_state(input_path)
+    region = oc.make_box((10, 10, 10), (60, 60, 60))
+    _, expected = __bound_tags(state, region, snap)
+
+    rows = np.random.default_rng(0).permutation(len(state))
+    _, found = __bound_tags(dsops.take_rows(state, rows), region, snap)
+    np.testing.assert_array_equal(found, expected)
+
+
+def test_take_rows_keeps_dataset_order(input_path):
+    ds = oc.open(input_path)
+    tags = ds.select("fof_halo_tag").get_data("numpy")
+    rows = np.array([40, 3, 17, 0], dtype=np.int64)
+    taken = ds.take_rows(rows).select("fof_halo_tag").get_data("numpy")
+    np.testing.assert_array_equal(taken, tags[np.sort(rows)])
+
+
+def test_sorted_take_rows_keeps_sort_order(input_path):
+    ds = oc.open(input_path).sort_by("fof_halo_mass")
+    tags = ds.select("fof_halo_tag").get_data("numpy")
+    rows = np.array([40, 3, 17, 0], dtype=np.int64)
+    taken = ds.take_rows(rows).select("fof_halo_tag").get_data("numpy")
+    np.testing.assert_array_equal(taken, tags[np.sort(rows)])
+
+
+def test_take_rows_rejects_duplicates(input_path):
+    ds = oc.open(input_path)
+    with pytest.raises(ValueError, match="must not contain duplicates"):
+        ds.take_rows(np.array([3, 5, 3], dtype=np.int64))
+
+
+def test_log10_of_littleh_unit_roundtrip(input_path, tmp_path):
+    ds = (
+        oc.open(input_path)
+        .filter(oc.col("sod_halo_M500c") > 0)
+        .take(100)
+        .select(log_m500=oc.col("sod_halo_M500c").log10())
+    )
+    scalefree = ds.with_units("scalefree").get_data("numpy")
+    oc.write(tmp_path / "log.hdf5", ds)
+
+    reopened = oc.open(tmp_path / "log.hdf5")
+    h = reopened.cosmology.h
+
+    default = reopened.get_data("astropy")
+    assert default.unit == u.DexUnit(u.Msun)
+    assert np.allclose(default.value, scalefree - np.log10(h))
+
+    sf = reopened.with_units("scalefree").get_data("astropy")
+    assert sf.unit == u.DexUnit(u.Msun / cu.littleh)
+    assert np.allclose(sf.value, scalefree)
+
+    physical = reopened.with_units("physical").get_data("astropy")
+    assert physical.unit == u.DexUnit(u.Msun)
+    assert np.allclose(physical.value, scalefree - np.log10(h))
+
+    back = reopened.with_units("physical").with_units("scalefree")
+    assert np.allclose(back.get_data("numpy"), scalefree)
+
+
+def test_log10_of_distance_unit_conventions(test_data, tmp_path):
+    path = test_data.snapshot.alternate_step
+    base = oc.open(path).filter(oc.col("sod_halo_radius") > 0).take(100)
+    linear = {
+        convention: base.with_units(convention)
+        .select("sod_halo_radius")
+        .get_data("numpy")
+        for convention in ("scalefree", "comoving", "physical")
+    }
+
+    ds = base.select(log_r=oc.col("sod_halo_radius").log10())
+    oc.write(tmp_path / "log.hdf5", ds)
+    reopened = oc.open(tmp_path / "log.hdf5")
+
+    for convention, unit in (
+        ("scalefree", u.DexUnit(u.Mpc / cu.littleh)),
+        ("comoving", u.DexUnit(u.Mpc)),
+        ("physical", u.DexUnit(u.Mpc)),
+    ):
+        data = reopened.with_units(convention).get_data("astropy")
+        assert data.unit == unit
+        assert np.allclose(data.value, np.log10(linear[convention]))
+
+    back = reopened.with_units("physical").with_units("scalefree")
+    assert np.allclose(back.get_data("numpy"), np.log10(linear["scalefree"]))

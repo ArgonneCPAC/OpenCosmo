@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from opencosmo.collection.lightcone.scope import LightconeScope
+from opencosmo.spatial.region import combine
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -58,16 +59,18 @@ class LightconeState:
         return {k: v for k, v in descriptions.items() if k not in self.hidden}
 
     @property
-    def units(self) -> dict[str, u.Unit | None]:
+    def units(self) -> dict[str, u.UnitBase | None]:
         units = self.leaves[0][1].units
         return {k: v for k, v in units.items() if k not in self.hidden}
 
     @property
     def region(self) -> Region | None:
         regions = [leaf.region for _, leaf in self.leaves]
+        if any(region is None for region in regions):
+            return None
         if len(regions) == 1:
             return regions[0]
-        return regions[0].combine(*regions[1:])  # type: ignore[union-attr]
+        return combine(*(r for r in regions if r is not None))
 
 
 def from_leaves(
@@ -78,7 +81,8 @@ def from_leaves(
     sort_key: tuple[str, bool] | None = None,
     scope: LightconeScope | None = None,
 ) -> LightconeState:
-    leaves = tuple(leaves)
+    # Lightcones are not instrumented, so their leaves never record operations
+    leaves = tuple((key, replace(leaf, log=None)) for key, leaf in leaves)
     if not leaves:
         raise ValueError("A lightcone must contain at least one dataset!")
     if len({len(key) for key, _ in leaves}) != 1:

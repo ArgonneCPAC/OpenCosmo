@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     Literal,
     cast,
@@ -18,8 +19,21 @@ if TYPE_CHECKING:
 
     import astropy.units as u
     import numpy as np
+    import numpy.typing as npt
+    from annotated_types import Ge
 
-    from opencosmo.column.column import ConstructedColumn
+    from opencosmo.collection.structure.types import (
+        ColumnNames,
+        StructureDrop,
+        StructureSelection,
+        StructureUnitSettings,
+        UnitConversions,
+    )
+    from opencosmo.column.column import (
+        ColumnMask,
+        CompoundColumnMask,
+        ConstructedColumn,
+    )
     from opencosmo.dtypes import HaccSimulationParameters
     from opencosmo.header import OpenCosmoHeader
     from opencosmo.index import DataIndex
@@ -66,7 +80,7 @@ class StructureCollection:
         return len(self.__state)
 
     def __dir__(self):
-        return list(self.__state.header.parameters.keys()) + super().__dir__()
+        return [*self.__state.header.parameters, *super().__dir__()]
 
     def __getattr__(self, key: str):
         if key == "_StructureCollection__state":
@@ -77,9 +91,8 @@ class StructureCollection:
             return object.__getattribute__(self, key)
 
     @property
-    def dtype(self):
-        structure_type = self.__state.header.file.dt
-        return structure_type
+    def dtype(self) -> str:
+        return self.__state.dtype
 
     @property
     def header(self) -> OpenCosmoHeader:
@@ -300,7 +313,9 @@ class StructureCollection:
         """
         return scops.get_pixels(self.__state, nside)
 
-    def pixel_search(self, pixels: np.ndarray, nside: int = 64) -> StructureCollection:
+    def pixel_search(
+        self, pixels: npt.NDArray[np.integer], nside: int = 64
+    ) -> StructureCollection:
         """
         Return the subset of this lightcone structure collection that falls within
         a set of HEALPix pixels.
@@ -390,6 +405,25 @@ class StructureCollection:
 
         The collection will now contain a column named "offset" with the results of the
         computation applied to each halo in the collection.
+
+        Your function can instead take column names as arguments. The dataset each
+        column belongs to is inferred, as in :py:meth:`select
+        <opencosmo.StructureCollection.select>`, and only those columns are read.
+        Columns from the halo or galaxy properties are passed as single values, and
+        columns from linked datasets are passed as arrays holding that structure's rows:
+
+        .. code-block:: python
+
+            def gas_fraction(fof_halo_mass, mass):
+                return np.sum(mass) / fof_halo_mass
+
+            collection = collection.with_datasets(["halo_properties", "gas_particles"])
+            collection = collection.evaluate(gas_fraction)
+
+        If a column name appears in more than one dataset a ``ValueError`` is raised.
+        Use :py:meth:`with_datasets <opencosmo.StructureCollection.with_datasets>` to
+        narrow the collection, or take dataset names as arguments as above. The results
+        are inserted into the halo or galaxy properties.
 
         It is not required to pass a list of column names for a given dataset. If a list
         is not provided, all columns will be passed to the computation function. Data will
@@ -523,7 +557,10 @@ class StructureCollection:
         return result
 
     def filter(
-        self, *masks, on_galaxies: bool = False, mode: str = "global"
+        self,
+        *masks: ColumnMask | CompoundColumnMask,
+        on_galaxies: bool = False,
+        mode: Literal["local", "global"] = "global",
     ) -> StructureCollection:
         """
         Apply a filter to the halo or galaxy properties. Filters are constructed with
@@ -571,9 +608,9 @@ class StructureCollection:
 
     def select(
         self,
-        *select_args,
-        mode: str = "global",
-        **select_kwargs: str | Iterable[str] | dict,
+        *select_args: ColumnNames,
+        mode: Literal["local", "global"] = "global",
+        **select_kwargs: StructureSelection,
     ) -> StructureCollection:
         """
         Select columns from the datasets in this collection.
@@ -658,9 +695,9 @@ class StructureCollection:
 
     def drop(
         self,
-        *drop_args: str | Iterable[str],
-        **columns_to_drop: str | Iterable[str] | dict,
-    ):
+        *drop_args: ColumnNames,
+        **columns_to_drop: StructureDrop,
+    ) -> StructureCollection:
         """
         Drop columns by automatically matching their names to datasets in this
         collection. Like :py:meth:`StructureCollection.select
@@ -723,10 +760,11 @@ class StructureCollection:
 
     def with_units(
         self,
-        convention: str | None = None,
-        conversions: dict[u.Unit, u.Unit] | None = None,
-        **dataset_conversions: dict,
-    ):
+        convention: Literal["scalefree", "comoving", "physical", "unitless"]
+        | None = None,
+        conversions: UnitConversions | None = None,
+        **dataset_conversions: StructureUnitSettings,
+    ) -> StructureCollection:
         """
         Apply the given unit convention to the collection, or convert a subset
         of the columns in one or more of these datasets into a compatible
@@ -796,8 +834,11 @@ class StructureCollection:
         )
 
     def take(
-        self, n: int, at: str = "random", mode: Literal["local", "global"] = "local"
-    ):
+        self,
+        n: Annotated[int, Ge(0)],
+        at: Literal["start", "end", "random"] = "random",
+        mode: Literal["local", "global"] = "local",
+    ) -> StructureCollection:
         """
         Take some number of structures from the collection.
         See :py:meth:`opencosmo.Dataset.take`.
@@ -829,8 +870,11 @@ class StructureCollection:
         return self.__with_state(scops.take(self.__state, n, at, mode))
 
     def take_range(
-        self, start: int, end: int, mode: Literal["local", "global"] = "local"
-    ):
+        self,
+        start: Annotated[int, Ge(0)],
+        end: Annotated[int, Ge(0)],
+        mode: Literal["local", "global"] = "local",
+    ) -> StructureCollection:
         """
         Create a new collection from a row range in this collection. We use standard
         indexing conventions, so the rows included will be start -> end - 1.
@@ -866,10 +910,12 @@ class StructureCollection:
         """
         return self.__with_state(scops.take_range(self.__state, start, end, mode))
 
-    def take_rows(self, rows: np.ndarray | DataIndex):
+    def take_rows(self, rows: np.ndarray | DataIndex) -> StructureCollection:
         """
-        Take the rows of this collection  specified by the :code:`rows` argument.
-        :code:`rows` should be an array of integers.
+        Take the rows of this collection specified by the :code:`rows` argument.
+        :code:`rows` should be an array of integers. They may be given in any
+        order but must not repeat. The result keeps this collection's row order
+        (its sort order, if sorted), not the order of :code:`rows`.
 
         Parameters:
         -----------
@@ -883,7 +929,7 @@ class StructureCollection:
         -------
         ValueError:
             If any of the indices is less than 0 or greater than the length of the
-            dataset.
+            dataset, or if any index is repeated.
 
         """
         return self.__with_state(scops.take_rows(self.__state, rows))
@@ -893,9 +939,9 @@ class StructureCollection:
         dataset: str,
         descriptions: str | dict[str, str] | None = None,
         allow_overwrite: bool = False,
-        mode: str = "global",
-        **new_columns: ConstructedColumn | np.ndarray,
-    ):
+        mode: Literal["local", "global"] = "global",
+        **new_columns: ConstructedColumn | np.ndarray | u.Quantity,
+    ) -> StructureCollection:
         """
         Add new column(s) to one of the datasets in this collection. This behaves
         exactly like :py:meth:`oc.Dataset.with_new_columns`, except that you must
@@ -997,7 +1043,7 @@ class StructureCollection:
                 for name, value in structure.items()
             }
 
-    def with_datasets(self, datasets: str | Iterable[str]):
+    def with_datasets(self, datasets: ColumnNames) -> StructureCollection:
         """
         Create a new collection out of a subset of the datasets in this collection.
         It is also possible to do this when you iterate over the collection with

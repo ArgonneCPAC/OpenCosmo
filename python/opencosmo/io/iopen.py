@@ -12,7 +12,12 @@ from opencosmo.collection.healpix_map.state import HealpixMapState
 from opencosmo.dataset import state as st
 from opencosmo.header import OpenCosmoHeader
 from opencosmo.io import plan
-from opencosmo.io.discover import discover_all, has_maps, is_particle_group
+from opencosmo.io.discover import (
+    discover_all,
+    has_maps,
+    is_particle_group,
+    is_snapshot_particle_group,
+)
 from opencosmo.io.specs import group_by_scope, match_spec
 from opencosmo.mpi import get_comm_world
 from opencosmo.plugins.contexts import DatasetOpenCtx, HookPoint
@@ -23,7 +28,9 @@ from opencosmo.spatial.index import (
     get_region,
     open_spatial_index,
 )
+from opencosmo.spatial.protocols import Region2d
 from opencosmo.spatial.region import FullSkyRegion, HealpixRegion
+from opencosmo.static import PowerSpectrum
 from opencosmo.units import UnitConvention
 from opencosmo.utils import normalize_kwarg_name
 from opencosmo.uuid import get_column_uuid
@@ -42,6 +49,8 @@ if TYPE_CHECKING:
     from opencosmo.io.io import MpiMode
     from opencosmo.io.specs import SpecState
     from opencosmo.mapping.mapping import DatasetMatchSet
+    from opencosmo.spatial.protocols import Region, SpatialIndex
+    from opencosmo.units.spec import UnitSpec
 
 """
 This file contains all the internal logic for opening a file or files.
@@ -121,7 +130,7 @@ class DatasetTarget:
         return self.layout.path.rsplit("/", 1)[0] or "/"
 
     @cached_property
-    def column_units(self) -> dict[str, str | None]:
+    def column_units(self) -> dict[str, UnitSpec]:
         return dict(zip(self.layout.column_names, self.layout.column_units))
 
     @cached_property
@@ -225,6 +234,8 @@ def open_files(
     # StructureCollection). Opening particles on their own is unsupported: if every
     # discovered group is a particle group, there is nothing to anchor them, so fail
     # loudly rather than fabricate a SimulationCollection of orphaned particle types.
+    # Snapshot particle files are the exception: their particle types are complete
+    # on their own and open as a ParticleCollection.
     groups = [g for fl in ordinary_layouts for g in fl.groups]
 
     groups_by_uuid = {group.uuid: group for group in groups if group.uuid is not None}
@@ -248,7 +259,11 @@ def open_files(
                     f"{reference.row_count}; {details}."
                 )
 
-    if groups and all(is_particle_group(g) for g in groups):
+    if (
+        groups
+        and all(is_particle_group(g) for g in groups)
+        and not all(is_snapshot_particle_group(g) for g in groups)
+    ):
         raise ValueError(
             "Cannot open particle data on its own. Particle datasets must be opened "
             "together with their properties dataset (e.g. halo or galaxy properties), "
@@ -269,6 +284,14 @@ def open_files(
         sub = scopes[scope_name]
         spec = match_spec(sub)
         if spec is None:
+            scope_paths = sorted({str(fl.path) for fl in sub})
+            if len(scope_paths) > 1:
+                raise ValueError(
+                    f"{', '.join(scope_paths)} all come from simulation '{scope_name}' "
+                    "but cannot be combined into a collection. Datasets from the "
+                    "same simulation must form a structure collection or be opened "
+                    "separately."
+                )
             raise ValueError(
                 "Failed to open file. This is likely a bug. Please report it on github"
             )
@@ -344,14 +367,23 @@ def open_files(
                 + "."
             )
     if match_set is not None:
-        if any(len(uuids) > 1 for uuids in children_by_uuid.values()):
-            raise ValueError("Mapping is currently only supported for single catalogs")
-        match_set = match_set.with_aliases(
-            {
-                normalize_kwarg_name(name): next(iter(uuids))
-                for name, uuids in children_by_uuid.items()
-            }
-        )
+        aliases = {}
+        for name, uuids in children_by_uuid.items():
+            overlap = uuids.intersection(match_set.endpoints)
+            if len(overlap) == 0:
+                continue
+            elif len(overlap) > 1:
+                raise ValueError(
+                    "When matching a structure collection, only a single dataset can be part of the match set"
+                )
+            aliases[normalize_kwarg_name(name)] = next(iter(overlap))
+
+        if not aliases:
+            raise ValueError(
+                "Received a match set but it does not map any of the provided datasets!"
+            )
+
+        match_set = match_set.with_aliases(aliases)
 
     # A mapping resolves to nothing usable whenever fewer than two of its endpoints
     # were opened — the "ignore unresolvable endpoints" rule applied consistently.
@@ -360,11 +392,12 @@ def open_files(
     if len(children) == 1 and match_set is None:
         return next(iter(children.values()))
 
+    from opencosmo.collection.particles.state import ParticleState
     from opencosmo.collection.simulation import state as simst
 
     members: dict[str, SimulationChild] = {}
     for name, child in children.items():
-        if isinstance(child, HealpixMapState):
+        if isinstance(child, HealpixMapState | ParticleState | PowerSpectrum):
             raise TypeError(
                 "Simulation collection only accepts datasets, lightcones, "
                 "and structure collections"
@@ -458,9 +491,11 @@ def open_dataset(
         assert header.healpix_map["full_sky"]
         sim_region = FullSkyRegion()
     elif not header.file.is_lightcone:
-        p1 = (0, 0, 0)
-        p2 = tuple(box_size for _ in range(3))
-        sim_region = oc.make_box(p1, p2)
+        if box_size is None:
+            raise ValueError(
+                "Cannot open a snapshot dataset whose header has no simulation box size"
+            )
+        sim_region = oc.make_box((0, 0, 0), (box_size, box_size, box_size))
 
     spatial_index_data = target.spatial_index
     spatial_index = (
@@ -497,10 +532,19 @@ def _open_healpix_map(state: DatasetState) -> HealpixMapState:
     return mapst.from_dataset(state)
 
 
-def _expand_lightcone_region(region, spatial_index):
+def _expand_lightcone_region(
+    region: Region | None, spatial_index: SpatialIndex
+) -> HealpixRegion:
     import healpy as hp
 
     region = get_region(spatial_index, region)
+    if not isinstance(region, HealpixRegion):
+        if not isinstance(region, Region2d):
+            raise TypeError(
+                f"Cannot partition a lightcone by a {type(region).__name__}; "
+                "lightcone regions must be 2-dimensional"
+            )
+        region = region.into_healpix_region(2**spatial_index.level)
 
     pixels = region.pixels
     npix_ratio = hp.nside2npix(2**spatial_index.level) // hp.nside2npix(region.nside)

@@ -1,21 +1,30 @@
 from __future__ import annotations
 
+import warnings
 from collections import defaultdict
 from inspect import Parameter, signature
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from astropy.units import Quantity
 
 from opencosmo.column.column import EvaluatedColumn
-from opencosmo.column.evaluate import EvaluateStrategy, do_first_evaluation
+from opencosmo.column.evaluate import (
+    EvaluateStrategy,
+    do_first_evaluation,
+    function_name,
+)
 from opencosmo.dataset import operations as dsops
 from opencosmo.dataset.formats import concat_chunks, fetch_as_dict
+from opencosmo.units import UnitConvention
+from opencosmo.units.converters import get_unit_distance_power
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     from opencosmo.dataset.state import DatasetState
+    from opencosmo.units.types import UnitValue
 
 """
 Although the user-facing name for this operation is "evaluate", the pattern 
@@ -186,13 +195,14 @@ def verify_for_lazy_evaluation(
         }
         produces = set(first_values.keys())
     else:
+        name = function_name(func)
         units = {
-            func.__name__: first_values.unit
-            if isinstance(first_values, Quantity)
-            else None
+            name: first_values.unit if isinstance(first_values, Quantity) else None
         }
-        produces = {func.__name__}
+        produces = {name}
 
+    unit_context = state.unit_handler.context
+    convention = unit_context.convention
     column = EvaluatedColumn(
         func,
         required_columns,
@@ -202,9 +212,41 @@ def verify_for_lazy_evaluation(
         eval_strategy,
         batch_size=batch_size,
         should_unpack_data=should_unpack_data,
+        _unit_context=unit_context,
+        _is_comoving=__output_is_comoving(state, required_columns, units, convention),
         **evaluator_kwargs,
     )
     return column
+
+
+def __output_is_comoving(
+    state: DatasetState,
+    required_columns: set[str],
+    output_units: dict[str, UnitValue],
+    convention: UnitConvention,
+) -> bool:
+    if convention not in (UnitConvention.COMOVING, UnitConvention.SCALEFREE):
+        return False
+    current_units = state.unit_handler.current_units
+    comoving_flags = state.unit_handler.comoving_flags
+    distance_flags = {
+        comoving_flags[name]
+        for name in sorted(required_columns)
+        if name in comoving_flags
+        and (unit := current_units.get(name)) is not None
+        and get_unit_distance_power(unit) is not None
+    }
+    has_distance_output = any(
+        unit is not None and get_unit_distance_power(unit) is not None
+        for unit in output_units.values()
+    )
+    if has_distance_output and distance_flags == {True, False}:
+        warnings.warn(
+            "The inputs to this evaluated column mix comoving and non-comoving "
+            "lengths. Its output will be treated as comoving.",
+            skip_file_prefixes=(str(Path(__file__).parents[1]),),
+        )
+    return not distance_flags or True in distance_flags
 
 
 def __verify(

@@ -15,8 +15,13 @@ if TYPE_CHECKING:
     from types import ModuleType
 
     import opencosmo as oc
+    from opencosmo.collection.healpix_map.state import HealpixMapState
+    from opencosmo.collection.lightcone.state import LightconeState
+    from opencosmo.collection.particles.state import ParticleState
     from opencosmo.collection.simulation.state import SimulationState
-    from opencosmo.io.specs import SpecState
+    from opencosmo.collection.structure.state import StructureState
+    from opencosmo.dataset.state import DatasetState
+    from opencosmo.static import PowerSpectrum
 
     from .protocols import Writeable
 
@@ -73,6 +78,8 @@ def open(
     | oc.StructureCollection
     | oc.SimulationCollection
     | oc.HealpixMap
+    | oc.ParticleCollection
+    | oc.PowerSpectrum
 ):
     """
     Open a dataset or data collection from one or more opencosmo files.
@@ -144,14 +151,31 @@ def open(
     """
     # Deferred: opencosmo.io is imported while the facades are still initializing.
     from opencosmo import facade
+    from opencosmo.static import PowerSpectrum
 
-    return facade.wrap(open_state(*files, mpi_mode=mpi_mode, **open_kwargs))
+    opened = open_state(*files, mpi_mode=mpi_mode, **open_kwargs)
+    # A power spectrum is read eagerly into its user-facing object; it has no
+    # backend state to wrap.
+    if isinstance(opened, PowerSpectrum):
+        return opened
+    return facade.wrap(opened)
 
 
+# The return type is spelled out rather than aliased: ty does not expand a
+# PEP 695 alias inside a union across facade.wrap's overloads.
 def open_state(
     *files: str | Path, mpi_mode: str = "spatial", **open_kwargs: bool
-) -> SpecState | SimulationState:
-    """Open files as a backend state. See :py:func:`open` for the arguments."""
+) -> (
+    DatasetState
+    | LightconeState
+    | StructureState
+    | HealpixMapState
+    | SimulationState
+    | ParticleState
+    | PowerSpectrum
+):
+    """Open files as a backend state, or as a PowerSpectrum, which has none. See
+    :py:func:`open` for the arguments."""
     try:
         mode = MpiMode(mpi_mode)
     except ValueError:
@@ -183,7 +207,8 @@ def write(
         The dataset to write.
     overwrite : bool, default = False
         If the file already exists, overwrite it
-
+    compress : bool, default = True
+        If True, compress the written datasets with Blosc.
 
     Raises
     ------

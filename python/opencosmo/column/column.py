@@ -10,27 +10,29 @@ from typing import (
     Any,
     Protocol,
     Self,
-    Union,
 )
 
-import astropy.units as u  # type: ignore
+import astropy.units as u
 import numpy as np
 
 from opencosmo.column.evaluate import (
     EvaluateStrategy,
     evaluate_chunks,
     evaluate_vectorized,
+    function_name,
 )
 from opencosmo.units import UnitsError
 from opencosmo.uuid import get_derived_column_uuid
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from uuid import UUID
-
-    from astropy import table
 
     from opencosmo.column.reducer import Reducer
     from opencosmo.index import DataIndex
+    from opencosmo.units import UnitConvention
+    from opencosmo.units.handler import UnitContext
+    from opencosmo.units.types import UnitValue
 
 Comparison = Callable[[float, float], bool]
 """
@@ -145,8 +147,8 @@ class Column:
 
     def __init__(
         self,
-        lhs: ColumnOrScalar,
-        rhs: ColumnOrScalar | None,
+        lhs: ExpressionOperand,
+        rhs: ExpressionOperand | None,
         operation: Callable,
         description: str | None = None,
         output_name: str | None = None,
@@ -165,7 +167,8 @@ class Column:
         self.__no_cache = no_cache
 
     def __repr__(self):
-        caller = currentframe().f_back.f_code.co_qualname
+        frame = currentframe()
+        caller = frame.f_back.f_code.co_qualname if frame and frame.f_back else None
         if self.operation is ident:
             return self.lhs
         op_ = render_op(self.operation)
@@ -186,29 +189,39 @@ class Column:
     def dep_map(self) -> dict[str, UUID] | None:
         return self.__dep_map
 
-    def bind(self, name_to_uuid: dict[str, UUID], all_known_uuids: set[UUID]) -> Column:
+    def bind(
+        self,
+        name_to_uuid: dict[str, UUID],
+        all_known_uuids: set[UUID],
+        *,
+        output_name: str | None = None,
+        description: str | None = None,
+    ) -> Column:
         """
         Resolve each dependency column name to the UUID of the producer that was
         producing it at the time this column was registered with a dataset.
         Returns a new bound Column; does not mutate this instance.
+        ``output_name`` and ``description`` override metadata on the returned copy.
         """
-        required_names = self._traverse_names()
+        name = output_name if output_name is not None else self.name
+        if name is None:
+            raise RuntimeError("Cannot bind an unnamed expression.")
+        required_names = self.requires_names
         if missing := required_names.difference(name_to_uuid):
             raise ValueError(f"Derived column depends on unknown columns {missing}")
 
-        dep_map = {name: name_to_uuid[name] for name in self._traverse_names()}
-        uuid = get_derived_column_uuid(
-            set(dep_map.values()), self.produces, all_known_uuids
-        )
+        dep_map = {name: name_to_uuid[name] for name in required_names}
+        uuid = get_derived_column_uuid(set(dep_map.values()), {name}, all_known_uuids)
 
         return Column(
             self.lhs,
             self.rhs,
             self.operation,
-            self.description,
-            self.name,
+            self.description if description is None else description,
+            name,
             _dep_map=dep_map,
             _uuid=uuid,
+            no_cache=self.__no_cache,
         )
 
     def with_reducer(self, reducer: Reducer) -> Column:
@@ -226,6 +239,7 @@ class Column:
             self.name,
             _dep_map=self.__dep_map,
             _uuid=self.__uuid,
+            no_cache=self.__no_cache,
         )
 
     def _traverse_names(self) -> set[str]:
@@ -255,8 +269,10 @@ class Column:
         return self._traverse_names()
 
     @property
-    def produces(self):
-        return None if self.name is None else {self.name}
+    def produces(self) -> set[str]:
+        if self.name is None:
+            raise RuntimeError("Cannot get output names for an unnamed expression.")
+        return {self.name}
 
     @property
     def no_cache(self):
@@ -281,12 +297,16 @@ class Column:
 
         return lhs_valid and rhs_valid
 
-    def get_units(self, units: dict[str, u.Unit]):
+    def infer_unit(self, units: Mapping[str, UnitValue]) -> UnitValue:
+        """
+        Infer the unit of this single expression from the units of its inputs.
+        Works for unnamed expressions. See :meth:`get_units` for producer metadata.
+        """
         match self.lhs:
             case str():
                 lhs_unit = units[self.lhs]
             case Column() | DerivedScalarValue():
-                lhs_unit = self.lhs.get_units(units)
+                lhs_unit = self.lhs.infer_unit(units)
             case u.Quantity():
                 lhs_unit = self.lhs.unit
             case _:
@@ -295,7 +315,7 @@ class Column:
             case str():
                 rhs_unit = units[self.rhs]
             case Column() | DerivedScalarValue():
-                rhs_unit = self.rhs.get_units(units)
+                rhs_unit = self.rhs.infer_unit(units)
             case u.Quantity():
                 rhs_unit = self.rhs.unit
             case _:
@@ -321,7 +341,16 @@ class Column:
             case (_, _):
                 return self.operation(lhs_unit, rhs_unit)
 
-    def combine_on_left(self, other: ColumnOrScalar, operation: Callable):
+    def get_units(self, units: Mapping[str, UnitValue]) -> dict[str, UnitValue]:
+        """
+        Producer metadata: map the output name of this named expression to its
+        inferred unit.
+        """
+        if self.name is None:
+            raise RuntimeError("Cannot get output units for an unnamed expression.")
+        return {self.name: self.infer_unit(units)}
+
+    def combine_on_left(self, other: ExpressionOperand, operation: Callable):
         """
         Combine such that this column becomes the lhs of a new derived column.
         """
@@ -338,7 +367,7 @@ class Column:
             case _:
                 return NotImplemented
 
-    def combine_on_right(self, other: ColumnOrScalar, operation: Callable):
+    def combine_on_right(self, other: ExpressionOperand, operation: Callable):
         """
         Combine such that this column becomes the rhs of a new derived column.
         """
@@ -365,11 +394,11 @@ class Column:
     __sub__ = partialmethod(combine_on_left, operation=op.sub)
     __rsub__ = partialmethod(combine_on_right, operation=op.sub)
 
-    def log10(self, unit_container=u.DexUnit):
+    def log10(self, unit_container: type[u.LogUnit] = u.DexUnit):
         op = partial(_log10, unit_container=unit_container)
         return Column(self, None, op)
 
-    def exp10(self, expected_unit_container: u.LogUnit = u.DexUnit):
+    def exp10(self, expected_unit_container: type[u.LogUnit] = u.DexUnit):
         op = partial(_exp10, expected_unit_container=expected_unit_container)
         return Column(self, None, op)
 
@@ -382,7 +411,7 @@ class Column:
     def arccos(self) -> Column:
         return Column(self, None, _arccos)
 
-    def arctan2(self, other: ColumnOrScalar) -> Column:
+    def arctan2(self, other: ExpressionOperand) -> Column:
         return Column(self, other, _arctan2)
 
     def mean(self) -> DerivedScalarValue:
@@ -409,28 +438,34 @@ class Column:
     def quantile(self, q: float) -> DerivedScalarValue:
         return DerivedScalarValue(self, None, partial(_quantile, q=q))
 
-    def __eq__(self, other: float | u.Quantity) -> ColumnMask:  # type: ignore
+    def __eq__(  # ty: ignore[incompatible-method-override]
+        self, other: ComparisonOperand
+    ) -> ColumnMask:
         return ColumnMask(self, other, op.eq)
 
-    def __ne__(self, other: float | u.Quantity) -> ColumnMask:  # type: ignore
+    def __ne__(  # ty: ignore[incompatible-method-override]
+        self, other: ComparisonOperand
+    ) -> ColumnMask:
         return ColumnMask(self, other, op.ne)
 
-    def __gt__(self, other: float | u.Quantity) -> ColumnMask:
+    def __gt__(self, other: ComparisonOperand) -> ColumnMask:
         return ColumnMask(self, other, op.gt)
 
-    def __ge__(self, other: float | u.Quantity) -> ColumnMask:
+    def __ge__(self, other: ComparisonOperand) -> ColumnMask:
         return ColumnMask(self, other, op.ge)
 
-    def __lt__(self, other: float | u.Quantity) -> ColumnMask:
+    def __lt__(self, other: ComparisonOperand) -> ColumnMask:
         return ColumnMask(self, other, op.lt)
 
-    def __le__(self, other: float | u.Quantity) -> ColumnMask:
+    def __le__(self, other: ComparisonOperand) -> ColumnMask:
         return ColumnMask(self, other, op.le)
 
-    def isin(self, other: Iterable[float | u.Quantity]) -> ColumnMask:
+    def isin(self, other: Iterable[ScalarLiteral]) -> ColumnMask:
         return ColumnMask(self, other, np.isin)
 
-    def evaluate(self, data: dict[str, np.ndarray], *args) -> np.ndarray:
+    def evaluate(
+        self, data: dict[str, np.ndarray], index: DataIndex | None = None
+    ) -> np.ndarray:
         lhs: Any
         rhs: Any
         match self.lhs:
@@ -467,38 +502,39 @@ def _require_scalar_quantity(func: Callable) -> Callable:
     return wrapper
 
 
-ColumnOrScalar = Union[str, "Column", int, float, u.Quantity]
+type ScalarLiteral = int | float | u.Quantity
+type ExpressionOperand = str | Column | DerivedScalarValue | ScalarLiteral
+"""
+Operand of a column or scalar expression. Strings are column names. Scalar
+reductions are valid operands, as in ``(col("x") - col("x").mean()) / col("x").std()``.
+"""
+type ComparisonOperand = Column | DerivedScalarValue | ScalarLiteral
+# Operands are evaluated arrays, Quantities, or scalars; the result is a boolean mask.
+type MaskOperator = Callable[[Any, Any], np.ndarray]
 
 
 def _log10(
-    left: np.ndarray | u.Unit,
+    left: np.ndarray | u.UnitBase,
     right: None,
-    unit_container: u.LogUnit,
+    unit_container: type[u.LogUnit],
 ):
-    vals = left
-    unit = None
     if isinstance(left, u.UnitBase):
         return unit_container(left)
 
-    elif isinstance(left, u.Quantity):
-        vals = left.value
+    if isinstance(left, u.Quantity):
         unit = left.unit
         if isinstance(unit, u.LogUnit):
             raise ValueError("Cannot take the log of a log unit!")  # noqa: TRY004 — domain error, not a type error
+        return np.log10(left.value) * unit_container(unit)
 
-    new_vals = np.log10(vals)
-    if unit is not None:
-        return new_vals * unit_container(unit)
-    return new_vals
+    return np.log10(left)
 
 
 def _exp10(
-    left: np.ndarray | u.Unit,
+    left: np.ndarray | u.UnitBase,
     right: None,
-    expected_unit_container: u.LogUnit,
+    expected_unit_container: type[u.LogUnit],
 ):
-    vals = left
-    unit = None
     if isinstance(left, u.LogUnit):
         if not isinstance(left, expected_unit_container):
             raise TypeError(
@@ -506,8 +542,7 @@ def _exp10(
             )
         return left.physical_unit
 
-    elif isinstance(left, u.Quantity):
-        vals = left.value
+    if isinstance(left, u.Quantity):
         unit = left.unit
         if not isinstance(unit, u.LogUnit):
             raise TypeError(
@@ -517,14 +552,14 @@ def _exp10(
             raise TypeError(
                 f"Expected a unit of type {expected_unit_container}, found {type(left)}"
             )
+        return (10**left.value) * unit.physical_unit
 
-    new_vals = 10**vals
-    if unit is not None:
-        return new_vals * unit.physical_unit
-    return new_vals
+    if isinstance(left, u.UnitBase):
+        raise TypeError("Cannot raise 10 to a bare unit")
+    return 10**left
 
 
-def _sqrt(left: np.ndarray | u.Unit, right: None):
+def _sqrt(left: np.ndarray | u.UnitBase, right: None):
     return left**0.5
 
 
@@ -628,6 +663,12 @@ def _arctan2(left: Any, right: Any) -> Any:
 
 
 class ConstructedColumn(Protocol):
+    """A lazy producer, possibly unbound until registered with a dataset.
+
+    Binding resolves dependencies and output names without mutating the input.
+    Output metadata requires a named producer; UUID dependencies require binding.
+    """
+
     @property
     def uuid(self) -> UUID | None: ...
 
@@ -650,17 +691,22 @@ class ConstructedColumn(Protocol):
         self,
         name_to_uuid: dict[str, UUID],
         all_known_uuids: set[UUID],
-    ) -> Self: ...
+        *,
+        output_name: str | None = None,
+        description: str | None = None,
+    ) -> ConstructedColumn: ...
 
     @property
     def no_cache(self) -> bool: ...
     def evaluate(
         self,
         data: dict[str, np.ndarray],
-        index: DataIndex,
+        index: DataIndex | None,
     ) -> np.ndarray | dict[str, np.ndarray]: ...
 
-    def get_units(self, values: dict[str, u.Quantity]) -> dict[str, u.Unit]: ...
+    def get_units(self, units: Mapping[str, UnitValue]) -> dict[str, UnitValue]:
+        """Map each output name to its unit, given the units of the inputs."""
+        ...
 
 
 class RawColumn:
@@ -753,10 +799,11 @@ class RawColumn:
     def description(self):
         return self.__description
 
-    def get_units(self, values: dict[str, u.Quantity]) -> dict[str, u.Unit]:
-        return values[self.__name]
+    def get_units(self, units: Mapping[str, UnitValue]) -> dict[str, UnitValue]:
+        """Producer metadata: the unit of the underlying column, under its output name."""
+        return {name: units[self.__name] for name in self.produces}
 
-    def evaluate(self, data: dict[str, np.ndarray], *args):
+    def evaluate(self, data: dict[str, np.ndarray], *a, **kw):
         return data[self.__name]
 
 
@@ -772,8 +819,8 @@ class DerivedScalarValue:
 
     def __init__(
         self,
-        lhs: ColumnOrScalar | DerivedScalarValue,
-        rhs: ColumnOrScalar | DerivedScalarValue | None,
+        lhs: ExpressionOperand,
+        rhs: ExpressionOperand | None,
         operation: Callable,
         description: str | None = None,
         output_name: str | None = None,
@@ -826,8 +873,10 @@ class DerivedScalarValue:
         return self._traverse_names()
 
     @property
-    def produces(self):
-        return None if self.name is None else {self.name}
+    def produces(self) -> set[str]:
+        if self.name is None:
+            raise RuntimeError("Cannot get output names for an unnamed expression.")
+        return {self.name}
 
     @property
     def no_cache(self):
@@ -858,27 +907,35 @@ class DerivedScalarValue:
         )
 
     def bind(
-        self, name_to_uuid: dict[str, UUID], all_known_uuids: set[UUID]
+        self,
+        name_to_uuid: dict[str, UUID],
+        all_known_uuids: set[UUID],
+        *,
+        output_name: str | None = None,
+        description: str | None = None,
     ) -> DerivedScalarValue:
         """
         Resolve each dependency column name to the UUID of the producer that was
         producing it at the time this scalar was registered with a dataset.
         Returns a new bound DerivedScalarValue; does not mutate this instance.
+        ``output_name`` and ``description`` override metadata on the returned copy.
         """
-        assert self.name is not None
-        required_names = self._traverse_names()
+        name = output_name if output_name is not None else self.name
+        if name is None:
+            raise RuntimeError("Cannot bind an unnamed expression.")
+        required_names = self.requires_names
         if missing := required_names.difference(name_to_uuid):
             raise ValueError(f"Derived scalar depends on unknown columns {missing}")
 
-        dep_map = {name: name_to_uuid[name] for name in self._traverse_names()}
-        uuid = get_derived_column_uuid(dep_map.values(), self.produces, all_known_uuids)
+        dep_map = {name: name_to_uuid[name] for name in required_names}
+        uuid = get_derived_column_uuid(dep_map.values(), {name}, all_known_uuids)
 
         return DerivedScalarValue(
             self.lhs,
             self.rhs,
             self.operation,
-            self.description,
-            self.name,
+            self.description if description is None else description,
+            name,
             _dep_map=dep_map,
             no_cache=self.__no_cache,
             _uuid=uuid,
@@ -904,17 +961,21 @@ class DerivedScalarValue:
                 rhs_valid = True
         return lhs_valid and rhs_valid
 
-    def get_units(self, units: dict[str, u.Unit]):
+    def infer_unit(self, units: Mapping[str, UnitValue]) -> UnitValue:
+        """
+        Infer the unit of this single expression from the units of its inputs.
+        Works for unnamed expressions. See :meth:`get_units` for producer metadata.
+        """
         match self.lhs:
             case Column() | DerivedScalarValue():
-                lhs_unit = self.lhs.get_units(units)
+                lhs_unit = self.lhs.infer_unit(units)
             case u.Quantity():
                 lhs_unit = self.lhs.unit
             case _:
                 lhs_unit = None
         match self.rhs:
             case Column() | DerivedScalarValue():
-                rhs_unit = self.rhs.get_units(units)
+                rhs_unit = self.rhs.infer_unit(units)
             case u.Quantity():
                 rhs_unit = self.rhs.unit
             case _:
@@ -937,7 +998,18 @@ class DerivedScalarValue:
             case (_, _):
                 return self.operation(lhs_unit, rhs_unit)
 
-    def evaluate(self, data: dict[str, np.ndarray], *args) -> Any:
+    def get_units(self, units: Mapping[str, UnitValue]) -> dict[str, UnitValue]:
+        """
+        Producer metadata: map the output name of this named expression to its
+        inferred unit.
+        """
+        if self.name is None:
+            raise RuntimeError("Cannot get output units for an unnamed expression.")
+        return {self.name: self.infer_unit(units)}
+
+    def evaluate(
+        self, data: dict[str, np.ndarray], index: DataIndex | None = None
+    ) -> Any:
         match self.lhs:
             case Column() | DerivedScalarValue():
                 lhs = self.lhs.evaluate(data)
@@ -1005,22 +1077,26 @@ class DerivedScalarValue:
             case _:
                 return NotImplemented
 
-    def __eq__(self, other: float | u.Quantity) -> ColumnMask:  # type: ignore
+    def __eq__(  # ty: ignore[incompatible-method-override]
+        self, other: ComparisonOperand
+    ) -> ColumnMask:
         return ColumnMask(self, other, op.eq)
 
-    def __ne__(self, other: float | u.Quantity) -> ColumnMask:  # type: ignore
+    def __ne__(  # ty: ignore[incompatible-method-override]
+        self, other: ComparisonOperand
+    ) -> ColumnMask:
         return ColumnMask(self, other, op.ne)
 
-    def __gt__(self, other: float | u.Quantity) -> ColumnMask:
+    def __gt__(self, other: ComparisonOperand) -> ColumnMask:
         return ColumnMask(self, other, op.gt)
 
-    def __ge__(self, other: float | u.Quantity) -> ColumnMask:
+    def __ge__(self, other: ComparisonOperand) -> ColumnMask:
         return ColumnMask(self, other, op.ge)
 
-    def __lt__(self, other: float | u.Quantity) -> ColumnMask:
+    def __lt__(self, other: ComparisonOperand) -> ColumnMask:
         return ColumnMask(self, other, op.lt)
 
-    def __le__(self, other: float | u.Quantity) -> ColumnMask:
+    def __le__(self, other: ComparisonOperand) -> ColumnMask:
         return ColumnMask(self, other, op.le)
 
 
@@ -1031,7 +1107,7 @@ class EvaluatedColumn:
         requires: set[str],
         produces: set[str],
         format: str,
-        units: dict[str, u.Unit | None],
+        units: Mapping[str, UnitValue],
         strategy: EvaluateStrategy = EvaluateStrategy.ROW_WISE,
         batch_size: int = -1,
         should_unpack_data: bool = True,
@@ -1039,14 +1115,18 @@ class EvaluatedColumn:
         _dep_map: dict[str, UUID] | None = None,
         no_cache: bool = False,
         _uuid: UUID | None = None,
+        _unit_context: UnitContext | None = None,
+        _is_comoving: bool = True,
         **kwargs: Any,
     ):
         self.__func = func
+        self.__unit_context = _unit_context
+        self.__is_comoving = _is_comoving
         self.__requires = requires
         self.__should_unpack_data = should_unpack_data
         self.__kwargs = kwargs
         self.__produces = produces
-        self.__units = units
+        self.__units = dict(units)
         self.__format = format
         self.__strategy = strategy
         self.__batch_size = batch_size
@@ -1064,12 +1144,18 @@ class EvaluatedColumn:
         return self.__dep_map
 
     def bind(
-        self, name_to_uuid: dict[str, UUID], all_known_uuids: set[UUID]
+        self,
+        name_to_uuid: dict[str, UUID],
+        all_known_uuids: set[UUID],
+        *,
+        output_name: str | None = None,
+        description: str | None = None,
     ) -> EvaluatedColumn:
         """
         Resolve each dependency column name to the UUID of the producer that was
         producing it at the time this column was registered with a dataset.
         Returns a new bound EvaluatedColumn; does not mutate this instance.
+        Output names come from ``produces``; ``output_name`` is ignored.
         """
         dep_map = {name: name_to_uuid[name] for name in self.__requires}
         uuid = get_derived_column_uuid(
@@ -1084,10 +1170,12 @@ class EvaluatedColumn:
             self.__strategy,
             self.__batch_size,
             self.__should_unpack_data,
-            self.description,
+            self.description if description is None else description,
             _dep_map=dep_map,
             no_cache=self.__no_cache,
             _uuid=uuid,
+            _unit_context=self.__unit_context,
+            _is_comoving=self.__is_comoving,
             **self.__kwargs,
         )
 
@@ -1111,12 +1199,32 @@ class EvaluatedColumn:
             self.__should_unpack_data,
             self.description,
             _dep_map=self.__dep_map,
+            _unit_context=self.__unit_context,
+            _is_comoving=self.__is_comoving,
             **new_kwargs,
         )
 
     @property
     def name(self):
-        return self.__func.__name__
+        return function_name(self.__func)
+
+    @property
+    def unit_context(self) -> UnitContext | None:
+        """
+        The unit convention and conversions this column is always evaluated in, or
+        None if it is evaluated in whatever context the dataset is in.
+        """
+        return self.__unit_context
+
+    @property
+    def convention(self) -> UnitConvention | None:
+        if self.__unit_context is None:
+            return None
+        return self.__unit_context.convention
+
+    @property
+    def is_comoving(self) -> bool:
+        return self.__is_comoving
 
     @property
     def requires(self) -> set[UUID]:
@@ -1152,8 +1260,8 @@ class EvaluatedColumn:
     def kwarg_names(self):
         return self.__kwargs.keys()
 
-    def get_units(self, units: dict[str, np.ndarray]):
-        return self.__units
+    def get_units(self, units: Mapping[str, UnitValue]) -> dict[str, UnitValue]:
+        return dict(self.__units)
 
     def evaluate(self, data: dict[str, np.ndarray], index: DataIndex | None):
         data = {name: data[name] for name in self.__requires}
@@ -1245,6 +1353,20 @@ def _evaluate_scalar(scalar: DerivedScalarValue, data: dict[str, np.ndarray]) ->
     return scalar.evaluate(data)
 
 
+def _evaluate_operand(operand: Any, columns: dict[str, np.ndarray]) -> Any:
+    match operand:
+        case Column(lhs=str() as name, rhs=None, operation=operation) if (
+            operation is ident
+        ):
+            return columns[name]
+        case Column():
+            return operand.evaluate(columns)
+        case DerivedScalarValue():
+            return _evaluate_scalar(operand, columns)
+        case _:
+            return operand
+
+
 class ColumnMask:
     """
     A mask is a class that represents a mask on a column. ColumnMasks evaluate
@@ -1253,9 +1375,9 @@ class ColumnMask:
 
     def __init__(
         self,
-        left: ColumnOrScalar,
-        right: ColumnOrScalar,
-        operator: Callable[[table.Column, float | u.Quantity], np.ndarray],
+        left: ComparisonOperand,
+        right: ComparisonOperand | Iterable[ScalarLiteral],
+        operator: MaskOperator,
     ):
         self.left = left
         self.right = right
@@ -1279,37 +1401,12 @@ class ColumnMask:
         return requires_names
 
     def apply(self, columns: dict[str, np.ndarray]):
-        left: Any
-        match self.left:
-            case Column():
-                if self.left.rhs is None and self.left.operation is ident:
-                    assert isinstance(self.left.lhs, str)
-                    left = columns[self.left.lhs]
-                else:
-                    left = self.left.evaluate(columns)
-            case DerivedScalarValue():
-                left = _evaluate_scalar(self.left, columns)
-            case _:
-                left = self.left
-
-        right_selected = False
-        right: Any
-        match self.right:
-            case Column():
-                assert isinstance(self.right.lhs, str)
-                if self.right.rhs is None and self.right.operation is ident:
-                    right = columns[self.right.lhs]
-                else:
-                    right = self.right.evaluate(columns)
-                right_selected = True
-            case DerivedScalarValue():
-                right = _evaluate_scalar(self.right, columns)
-            case _:
-                right = self.right
+        left = _evaluate_operand(self.left, columns)
+        right = _evaluate_operand(self.right, columns)
         if (
             isinstance(left, u.Quantity)
             and not isinstance(right, u.Quantity)
-            and not right_selected
+            and not isinstance(self.right, Column)
         ):
             return self.operator(left.value, right)
         result = self.operator(left, right)
@@ -1327,10 +1424,10 @@ class ColumnMask:
         )
 
     def __and__(self, other: Self | CompoundColumnMask):
-        return CompoundColumnMask(self, other, lambda left, right: left & right)
+        return CompoundColumnMask(self, other, op.and_)
 
     def __or__(self, other: Self | CompoundColumnMask):
-        return CompoundColumnMask(self, other, lambda left, right: left | right)
+        return CompoundColumnMask(self, other, op.or_)
 
 
 class CompoundColumnMask:
@@ -1345,13 +1442,6 @@ class CompoundColumnMask:
         self.op = op
 
     @property
-    def requires(self):
-        columns = set()
-        columns |= self.left.requires
-        columns |= self.right.requires
-        return columns
-
-    @property
     def requires_names(self):
         columns = set()
         columns |= self.left.requires_names
@@ -1359,10 +1449,10 @@ class CompoundColumnMask:
         return columns
 
     def __and__(self, other: ColumnMask | Self):
-        return CompoundColumnMask(self, other, lambda left, right: left & right)
+        return CompoundColumnMask(self, other, op.and_)
 
     def __or__(self, other: ColumnMask | Self):
-        return CompoundColumnMask(self, other, lambda left, right: left | right)
+        return CompoundColumnMask(self, other, op.or_)
 
     def apply(self, columns: dict[str, np.ndarray]):
         left_mask = self.left.apply(columns)

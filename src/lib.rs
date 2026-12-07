@@ -6,7 +6,10 @@
 use pyo3::prelude::*;
 
 mod arrays;
+mod cosmology;
+mod graph;
 mod index;
+mod plan;
 mod spatial;
 
 #[pymodule]
@@ -16,5 +19,14 @@ mod _lib {
     use crate::index::index;
 
     #[pymodule_export]
+    use crate::plan::plan;
+
+    #[pymodule_export]
     use crate::spatial::spatial;
+
+    #[pymodule_export]
+    use crate::graph::graph;
+
+    #[pymodule_export]
+    use crate::cosmology::cosmology;
 }

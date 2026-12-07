@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import os
+import sys
+import traceback
+from contextlib import contextmanager
 from functools import cache
 from typing import TYPE_CHECKING, Any, overload
 
@@ -8,32 +12,83 @@ import numpy as np
 from opencosmo.index import coalesce_chunks, into_array, sort
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Mapping
+    from types import ModuleType
 
     from _typeshed import SupportsRichComparison
-
-try:
-    from mpi4py import MPI
-except (ImportError, RuntimeError):
-    MPI = None  # type: ignore
+    from mpi4py import MPI as _MPI
 
 
 def has_mpi() -> bool:
     return get_comm_world() is not None
 
 
+@contextmanager
+def abort_on_error(comm: _MPI.Comm | None) -> Generator[None]:
+    """Abort the MPI job on an ordinary exception instead of hanging in a collective.
+
+    On error, print the rank, exception type, and message plus the
+    traceback to stderr, then call ``comm.Abort(1)`` so the whole job
+    stops. There is no recovery: the original exception is always
+    re-raised (in serial mode, or if ``Abort`` unexpectedly returns).
+    Wrap code inside a collective HDF5 file context so the communicator
+    is aborted before the file's ``__exit__`` runs.
+    """
+    try:
+        yield
+    except Exception as error:
+        if comm is not None:
+            print(
+                f"rank {comm.Get_rank()}: {type(error).__name__}: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
+            traceback.print_exc(file=sys.stderr)
+            sys.stderr.flush()
+            comm.Abort(1)
+        raise
+
+
+# Read once at import: some modules pick their MPI code path at import time.
+MPI_DISABLED = os.environ.get("OPENCOSMO_DISABLE_MPI", "") not in ("", "0")
+
+_LAUNCHER_RANK_ENV = (
+    "PMI_RANK",
+    "PMIX_RANK",
+    "OMPI_COMM_WORLD_RANK",
+    "MV2_COMM_WORLD_RANK",
+    "SLURM_PROCID",
+)
+
+
 @cache
-def get_comm_world() -> MPI.Comm | None:
+def get_comm_world() -> _MPI.Comm | None:
+    if MPI_DISABLED:
+        return None
+    MPI = get_mpi()
     if MPI is None or MPI.COMM_WORLD.Get_size() == 1:
         return None
     return MPI.COMM_WORLD.Dup()
 
 
-def get_mpi():
-    return MPI
+def get_launcher_rank() -> int | None:
+    """This process's rank according to the job launcher, without using MPI."""
+    for name in _LAUNCHER_RANK_ENV:
+        if (value := os.environ.get(name, "")).isdigit():
+            return int(value)
+    return None
 
 
-def parallel_assert(condition: bool, comm: MPI.Comm | None = None):
+def get_mpi() -> ModuleType | None:
+    try:
+        from mpi4py import MPI
+
+        return MPI
+    except (ImportError, RuntimeError):
+        return None
+
+
+def parallel_assert(condition: bool, comm: _MPI.Comm | None = None):
     comm = comm or get_comm_world()
     assert comm is not None
     is_bool = comm.allgather(isinstance(condition, (np.bool, bool)))
@@ -45,13 +100,13 @@ def parallel_assert(condition: bool, comm: MPI.Comm | None = None):
         raise ValueError(f"Parallel assertion failed on ranks {failed}")
 
 
-def parallel_assert_is_simple_index(value, comm: MPI.Comm | None = None):
+def parallel_assert_is_simple_index(value, comm: _MPI.Comm | None = None):
     parallel_assert(isinstance(value, np.ndarray), comm)
     parallel_assert(value.ndim == 1, comm)
     parallel_assert(value.dtype == np.int64, comm)
 
 
-def parallel_assert_is_chunked_index(value: tuple, comm: MPI.Comm | None = None):
+def parallel_assert_is_chunked_index(value: tuple, comm: _MPI.Comm | None = None):
     has_shape = (
         len(value) == 2
         and isinstance(value[0], np.ndarray)
@@ -63,7 +118,7 @@ def parallel_assert_is_chunked_index(value: tuple, comm: MPI.Comm | None = None)
     parallel_assert(value[0].dtype == np.int64 and value[1].dtype == np.int64, comm)
 
 
-def parallel_assert_same_dtype(value: np.ndarray, comm: MPI.Comm | None = None):
+def parallel_assert_same_dtype(value: np.ndarray, comm: _MPI.Comm | None = None):
     parallel_assert(isinstance(value, np.ndarray), comm)
     assert comm is not None
     all_dtypes = comm.allgather(value.dtype)
@@ -71,7 +126,7 @@ def parallel_assert_same_dtype(value: np.ndarray, comm: MPI.Comm | None = None):
 
 
 def parallel_assert_compatible_shapes(
-    value: np.ndarray, comm: MPI.Comm | None = None, start_dim=1
+    value: np.ndarray, comm: _MPI.Comm | None = None, start_dim=1
 ):
     parallel_assert(isinstance(value, np.ndarray), comm)
     assert comm is not None
@@ -79,17 +134,17 @@ def parallel_assert_compatible_shapes(
     parallel_assert(len(set(shapes)) == 1, comm)
 
 
-def parallel_assert_can_stack(value: np.ndarray, comm: MPI.Comm | None = None):
+def parallel_assert_can_stack(value: np.ndarray, comm: _MPI.Comm | None = None):
     parallel_assert_same_dtype(value, comm)
     parallel_assert_compatible_shapes(value, comm)
 
 
-def parallel_assert_can_reduce(value: np.ndarray, comm: MPI.Comm | None = None):
+def parallel_assert_can_reduce(value: np.ndarray, comm: _MPI.Comm | None = None):
     parallel_assert_same_dtype(value, comm)
     parallel_assert_compatible_shapes(value, comm, start_dim=0)
 
 
-def get_subcom(include: list[bool], comm: MPI.Comm):
+def get_subcom(include: list[bool], comm: _MPI.Comm):
     group = comm.Get_group()
     new_group = group.Incl(np.flatnonzero(include).tolist())
     new_comm = comm.Create(new_group)
@@ -99,7 +154,7 @@ def get_subcom(include: list[bool], comm: MPI.Comm):
 
 def gather_index(
     index: np.ndarray | tuple[np.ndarray, np.ndarray],
-    comm: MPI.Comm,
+    comm: _MPI.Comm,
     all: bool = False,
     sorted=False,
 ):
@@ -128,7 +183,7 @@ def gather_index(
     return sort(result) if sorted else result
 
 
-def sum_scatter(data: np.ndarray, comm: MPI.Comm):
+def sum_scatter(data: np.ndarray, comm: _MPI.Comm):
     parallel_assert_can_stack(data, comm)
     row_counts = np.asarray(comm.allgather(len(data)), dtype=np.int64)
     parallel_assert(len(np.unique(row_counts)) == 1, comm)
@@ -147,7 +202,7 @@ def sum_scatter(data: np.ndarray, comm: MPI.Comm):
     comm.Reduce_scatter(
         data,
         recvbuf,
-        counts_per,  # type: ignore
+        counts_per.tolist(),
     )
     offsets = np.cumsum(counts_per)
     offset = 0 if comm.Get_rank() == 0 else offsets[comm.Get_rank() - 1]
@@ -155,7 +210,7 @@ def sum_scatter(data: np.ndarray, comm: MPI.Comm):
     return (recvbuf, offset)
 
 
-def gather_data(data: np.ndarray, comm: MPI.Comm, all: bool = False):
+def gather_data(data: np.ndarray, comm: _MPI.Comm, all: bool = False):
     from mpi4py.util import dtlib
 
     parallel_assert_can_stack(data, comm)
@@ -190,12 +245,13 @@ def gather_data(data: np.ndarray, comm: MPI.Comm, all: bool = False):
 
 
 def reduce_data(
-    data: np.ndarray, comm: MPI.Comm, all: bool = False, op: MPI.Op | None = None
+    data: np.ndarray, comm: _MPI.Comm, all: bool = False, op: _MPI.Op | None = None
 ):
     """
     Defaults to sum
     """
     parallel_assert_can_reduce(data, comm)
+    MPI = get_mpi()
 
     assert MPI is not None
     if op is None:
@@ -218,10 +274,10 @@ def reduce_data(
         return None
 
     arr = recvbuf[0]
-    return arr.reshape(data.shape)  # type: ignore
+    return arr.reshape(data.shape)
 
 
-def scatter_index(index: np.ndarray | None, length: int, comm: MPI.Comm):
+def scatter_index(index: np.ndarray | None, length: int, comm: _MPI.Comm):
     counts = comm.allgather(length)
     index_length = comm.bcast(len(index) if index is not None else None)
     parallel_assert(np.sum(counts) == index_length, comm)
@@ -235,6 +291,8 @@ def scatter_index(index: np.ndarray | None, length: int, comm: MPI.Comm):
         send_counts = None
 
     recvbuf = np.empty(length, np.int64)
+    MPI = get_mpi()
+    assert MPI is not None
     comm.Scatterv(
         [index, send_counts, displacements, MPI.INT64_T],
         recvbuf,
@@ -245,7 +303,7 @@ def scatter_index(index: np.ndarray | None, length: int, comm: MPI.Comm):
     # Note the uppercase 'G' which indicates a buffer/array optimization wrapper
 
 
-def scatter_data(data: np.ndarray | None, length: int, comm: MPI.Comm):
+def scatter_data(data: np.ndarray | None, length: int, comm: _MPI.Comm):
     from mpi4py.util import dtlib
 
     row_counts = np.asarray(comm.allgather(length), dtype=np.int64)
@@ -274,7 +332,7 @@ def scatter_data(data: np.ndarray | None, length: int, comm: MPI.Comm):
     return recvbuf.reshape((length, *trailing_shape))
 
 
-def redistribute_data(data: np.ndarray, target_rank: np.ndarray, comm: MPI.Comm):
+def redistribute_data(data: np.ndarray, target_rank: np.ndarray, comm: _MPI.Comm):
     from mpi4py.util import dtlib
 
     parallel_assert_is_simple_index(target_rank, comm)
@@ -317,7 +375,7 @@ def redistribute_data(data: np.ndarray, target_rank: np.ndarray, comm: MPI.Comm)
 
 
 def get_all_keys[T: SupportsRichComparison](
-    data: dict[T, Any], comm: MPI.Comm | None
+    data: Mapping[T, Any], comm: _MPI.Comm | None
 ) -> list[T]:
     """
     Return all keys in the dictionary across all ranks, sorted
@@ -335,19 +393,19 @@ def get_all_keys[T: SupportsRichComparison](
 
 @overload
 def get_all_entries[T: SupportsRichComparison, U](
-    data: dict[T, U], comm: MPI.Comm | None, default: None = None
+    data: Mapping[T, U], comm: _MPI.Comm | None, default: None = None
 ) -> Generator[tuple[T, U | None]]: ...
 
 
 @overload
 def get_all_entries[T: SupportsRichComparison, U](
-    data: dict[T, U], comm: MPI.Comm | None, default: Callable[[T], U]
+    data: Mapping[T, U], comm: _MPI.Comm | None, default: Callable[[T], U]
 ) -> Generator[tuple[T, U]]: ...
 
 
 def get_all_entries[T: SupportsRichComparison, U](
-    data: dict[T, U],
-    comm: MPI.Comm | None,
+    data: Mapping[T, U],
+    comm: _MPI.Comm | None,
     default: Callable[[T], U] | None = None,
 ) -> Generator[tuple[T, U | None]]:
     """

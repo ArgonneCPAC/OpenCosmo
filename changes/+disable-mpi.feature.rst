@@ -1,0 +1,1 @@
+Setting ``OPENCOSMO_DISABLE_MPI=1`` turns off opencosmo's use of MPI, so every rank in a multi-rank job opens the full dataset and behaves as though it is the only rank. In this mode only the launcher's rank 0 writes the file layout cache.
