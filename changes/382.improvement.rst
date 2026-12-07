@@ -1,1 +1,0 @@
-Reduce layout-cache size and serialization time for files with HEALPix coverage by reading region pixels from the source file on cache hits.

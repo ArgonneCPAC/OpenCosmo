@@ -1,1 +1,0 @@
-Fix a bug that could cause :py:meth:`Dataset.select <opencosmo.Dataset.select>` and :py:meth:`Lightcone.select <opencosmo.Lightcone.select>` to fail when provided with numpy arrays as columns.
