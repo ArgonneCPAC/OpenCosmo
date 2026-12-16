@@ -1,53 +1,47 @@
-# ruff: noqa
 from importlib import import_module
-from .mpi import reduce, gather
+from typing import Any
 
-__all__ = ["reduce", "gather"]
+from .mpi import gather, reduce
 
-known_analysis_tools = [
-    "create_yt_dataset",
-    "ProjectionPlot",
-    "SlicePlot",
-    "ParticleProjectionPlot",
-    "ProfilePlot",
-    "PhasePlot",
-    "visualize_halo",
-    "halo_projection_array",
-    "animate_halos",
+__all__ = [
     "binned_statistic",
+    "gather",
+    "hist1d",
+    "hist2d",
+    "reduce",
 ]
 
+_STATISTICS_TOOLS = frozenset({"binned_statistic", "hist1d", "hist2d"})
+_YT_VIZ_TOOLS = frozenset(
+    {
+        "ProjectionPlot",
+        "SlicePlot",
+        "ParticleProjectionPlot",
+        "ProfilePlot",
+        "PhasePlot",
+        "visualize_halo",
+        "halo_projection_array",
+        "animate_halos",
+    }
+)
+_YT_UTILS_TOOLS = frozenset({"create_yt_dataset"})
+_SUBMODULES = frozenset({"plotting", "statistics"})
 
-"""
-Right now, we have only have two analysis modules so we can handle them directly. In the 
-future we will need to implement a more robust system that handles things automatically.
-"""
+
+def __getattr__(name: str) -> Any:
+    if name in _SUBMODULES:
+        return import_module(f".{name}", package=__name__)
+    if name in _STATISTICS_TOOLS:
+        module = import_module(".statistics", package=__name__)
+    elif name in _YT_VIZ_TOOLS:
+        module = import_module(".yt_viz", package=__name__)
+    elif name in _YT_UTILS_TOOLS:
+        module = import_module(".yt_utils", package=__name__)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(module, name)
 
 
-def __getattr__(name):
-    if name in known_analysis_tools:
-        statistics = import_module(".statistics", package="opencosmo.analysis")
-        yt_viz = import_module(".yt_viz", package="opencosmo.analysis")
-        yt_utils = import_module(".yt_utils", package="opencosmo.analysis")
-
-        try:
-            return getattr(yt_viz, name)
-        except AttributeError:
-            pass
-        try:
-            return getattr(yt_utils, name)
-        except AttributeError:
-            pass
-        try:
-            return getattr(statistics, name)
-        except AttributeError:
-            pass
-
-        # except ImportError as ie:
-        #    raise ImportError(
-        #        "You tried to import one of the OpenCosmo YT tools, but your python "
-        #        "environment does not have the necessary dependencies. You can do install "
-        #        "them with `pip install opencosmo[analysis]`\n"
-        #        f"{ie}"
-        #    )
-    raise ImportError(f"Cannot import name '{name}' from opencosmo.analysis")
+def __dir__() -> list[str]:
+    lazy_names = _STATISTICS_TOOLS | _YT_VIZ_TOOLS | _YT_UTILS_TOOLS | _SUBMODULES
+    return sorted(set(globals()) | lazy_names)

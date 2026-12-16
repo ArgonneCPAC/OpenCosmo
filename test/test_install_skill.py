@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib
 import io
 import tarfile
 import urllib.error
@@ -9,10 +8,8 @@ from pathlib import Path
 import opencosmo
 import pytest
 from click.testing import CliRunner
+from opencosmo.analysis import skill
 from opencosmo.cli import cli
-
-# opencosmo.analysis.__getattr__ blocks `from opencosmo.analysis import skill`
-skill = importlib.import_module("opencosmo.analysis.skill")
 
 
 def __archive(files: dict[str, str]) -> bytes:
