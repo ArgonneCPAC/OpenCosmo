@@ -1,17 +1,15 @@
 from __future__ import annotations
 
-import importlib
 import io
 import tarfile
 import urllib.error
 from pathlib import Path
 
+import opencosmo
 import pytest
 from click.testing import CliRunner
+from opencosmo.analysis import skill
 from opencosmo.cli import cli
-
-# opencosmo.analysis.__getattr__ blocks `from opencosmo.analysis import skill`
-skill = importlib.import_module("opencosmo.analysis.skill")
 
 
 def __archive(files: dict[str, str]) -> bytes:
@@ -112,8 +110,9 @@ def test_cli_rejects_unknown_agent():
 
 def test_cli_local(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    tag = skill.release_tag(opencosmo.__version__)
     monkeypatch.setattr(
-        skill.urllib.request, "urlopen", __fake_urlopen({"1.4.7": __archive(GOOD)})
+        skill.urllib.request, "urlopen", __fake_urlopen({tag: __archive(GOOD)})
     )
     result = CliRunner().invoke(cli, ["install-skill", "pi", "--local"])
     assert result.exit_code == 0, result.output

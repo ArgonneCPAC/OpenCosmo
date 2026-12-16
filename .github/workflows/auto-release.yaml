@@ -2,14 +2,20 @@ name: auto release
 # Merging a PR into `release` that carries a `release:patch`, `release:minor`, or
 # `release:major` label bumps the version and runs the release pipeline.
 #
-# pull_request_target runs in the base-repo context so secrets are available for
-# PRs from forks. No PR code is executed here: the release workflow checks out the
-# `release` branch, which only contains the PR once a maintainer has merged it.
+# This uses `pull_request` rather than `pull_request_target` so it is not subject
+# to the default public-repository policy that blocks `pull_request_target`.
+# No PR code is executed: the release workflow checks out the `release` branch,
+# which only contains the PR once a maintainer has merged it. PRs from forks do
+# not have access to repository secrets, so release PRs must come from branches
+# in this repository.
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
     branches:
       - release
+
+permissions:
+  contents: read
 
 # Serialize releases so two quick merges cannot compute the same version.
 concurrency:
@@ -71,6 +77,8 @@ jobs:
     uses: ./.github/workflows/release.yaml
     with:
       version: ${{ needs.version.outputs.version }}
+    # The called workflow pushes the release commit and tag and creates the
+    # GitHub release, so it needs write access to repository contents.
     permissions:
       contents: write
     secrets: inherit
