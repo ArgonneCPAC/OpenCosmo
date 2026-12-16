@@ -76,14 +76,16 @@ jobs:
         run: echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
         env:
           platform: ${{ matrix.platform }}
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+      # Log in first: setting up Buildx pulls the BuildKit image from Docker Hub,
+      # and anonymous pulls from shared runners are rate limited.
       - name: Log in to Docker Hub
         if: ${{ inputs.push }}
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.docker-username }}
           password: ${{ secrets.docker-access-key }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
       - name: Build
         id: build
         uses: docker/build-push-action@v7
@@ -124,13 +126,15 @@ jobs:
           path: ${{ runner.temp }}/digests
           pattern: digests-*
           merge-multiple: true
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+      # Log in first: setting up Buildx pulls the BuildKit image from Docker Hub,
+      # and anonymous pulls from shared runners are rate limited.
       - name: Log in to Docker Hub
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.docker-username }}
           password: ${{ secrets.docker-access-key }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
       - name: Create and push manifest list
         working-directory: ${{ runner.temp }}/digests
         env:
