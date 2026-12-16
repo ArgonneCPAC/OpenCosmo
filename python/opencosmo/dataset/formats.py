@@ -3,7 +3,7 @@ from __future__ import annotations
 from functools import reduce
 from importlib import import_module
 from operator import add, mul
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import astropy.units as u
 import numpy as np
@@ -242,9 +242,12 @@ def average_chunks(chunks: list, weights: list[int], output_format: str):
         if not weighted:
             return pc.multiply(chunks[0], 0)
         total = sum(weight for _, weight in weighted)
+        weighted_chunks = [
+            pc.multiply(chunk, float(weight)) for chunk, weight in weighted
+        ]
+        # pyarrow-stubs infers a scalar/array/expression union for these overloads.
         numerator = reduce(
-            lambda a, b: pc.add(a, b),
-            [pc.multiply(chunk, float(weight)) for chunk, weight in weighted],
+            lambda a, b: pc.add(a, b), cast("list[pa.Array]", weighted_chunks)
         )
         return pc.divide(numerator, pa.scalar(float(total)))
 
