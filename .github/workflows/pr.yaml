@@ -22,6 +22,9 @@ jobs:
     with:
       tags: docker.io/astropatty/opencosmo:pr
       push: false
+    secrets:
+      docker-username: ${{ secrets.DOCKER_USERNAME }}
+      docker-access-key: ${{ secrets.DOCKER_ACCESS_KEY }}
   check-changelog:
     if: github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest

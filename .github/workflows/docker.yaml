@@ -67,6 +67,8 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
+    env:
+      HAS_DOCKER_CREDENTIALS: ${{ secrets.docker-username != '' && secrets.docker-access-key != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -79,11 +81,16 @@ jobs:
       # Log in first: setting up Buildx pulls the BuildKit image from Docker Hub,
       # and anonymous pulls from shared runners are rate limited.
       - name: Log in to Docker Hub
-        if: ${{ inputs.push }}
+        if: ${{ env.HAS_DOCKER_CREDENTIALS == 'true' }}
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.docker-username }}
           password: ${{ secrets.docker-access-key }}
+      # Fork and Dependabot PRs cannot read the secrets. Hosted runners come with
+      # their own Docker Hub login, and pulls fail outright when it is rejected.
+      - name: Fall back to anonymous Docker Hub pulls
+        if: ${{ env.HAS_DOCKER_CREDENTIALS != 'true' }}
+        run: docker logout
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
       - name: Build
