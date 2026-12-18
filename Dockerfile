@@ -56,6 +56,6 @@ COPY --from=build /added /
 
 # Fail the build, rather than the user, if the base image and the files above do
 # not fit together.
-RUN PYTHONDONTWRITEBYTECODE=1 python -c "import h5py, hdf5plugin, healpy, healsparse, mpi4py.MPI, opencosmo; assert h5py.get_config().mpi"
+RUN PYTHONDONTWRITEBYTECODE=1 python -c "import h5py, hdf5plugin, healpy, healsparse, mpi4py.MPI, opencosmo; assert h5py.get_config().mpi; assert h5py.h5z.filter_avail(h5py.h5z.FILTER_DEFLATE), 'HDF5 was built without gzip support'"
 
 WORKDIR /app
