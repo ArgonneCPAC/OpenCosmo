@@ -1,0 +1,1 @@
+Fixed the container image build after the base image changed its layout, and made the image about 17% smaller by building directly on the slimmed base image and dropping debug symbols and dependency test suites.
