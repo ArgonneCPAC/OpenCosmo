@@ -353,6 +353,86 @@ def test_populate_directory_cache_skips_and_reports_bad_files(
     assert bad.resolve() in result.failed
 
 
+def test_populate_directory_cache_keeps_existing_entries(
+    test_data, tmp_path: Path
+) -> None:
+    from opencosmo.io.cache import populate_directory_cache, read_layouts_from_cache
+
+    src = test_data.snapshot.primary.halo_properties
+    paths = [tmp_path.resolve() / name for name in ("a.hdf5", "b.hdf5")]
+    for path in paths:
+        path.write_bytes(src.read_bytes())
+
+    populate_directory_cache(tmp_path, pattern="a.hdf5")
+    result = populate_directory_cache(tmp_path, pattern="b.hdf5")
+
+    assert set(read_layouts_from_cache(result.cache_dir, paths)) == set(paths)
+
+
+def test_populate_directory_cache_failed_copy_changes_nothing(
+    test_data, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from opencosmo.io import cache
+
+    src = test_data.snapshot.primary.halo_properties
+    (tmp_path / "a.hdf5").write_bytes(src.read_bytes())
+    cache_dir = cache.populate_directory_cache(tmp_path).cache_dir
+    before = {p.name: p.read_bytes() for p in cache_dir.iterdir()}
+
+    (tmp_path / "b.hdf5").write_bytes(src.read_bytes())
+    original_copyfile = cache.shutil.copyfile
+
+    def _fail_on_published_db(source: Path, dest: Path) -> object:
+        if dest.name == "files.db" and cache_dir in dest.parents:
+            raise OSError("disk full")
+        return original_copyfile(source, dest)
+
+    monkeypatch.setattr(cache.shutil, "copyfile", _fail_on_published_db)
+    with pytest.raises(OSError, match="disk full"):
+        cache.populate_directory_cache(tmp_path)
+
+    assert {p.name: p.read_bytes() for p in cache_dir.iterdir()} == before
+
+
+def test_shared_cache_is_readable_while_database_is_locked(
+    test_data, tmp_path: Path
+) -> None:
+    """Stands in for network filesystems where SQLite cannot take locks."""
+    from opencosmo.io.cache import populate_directory_cache, read_layouts_from_cache
+
+    src = test_data.snapshot.primary.halo_properties
+    path = tmp_path.resolve() / "a.hdf5"
+    path.write_bytes(src.read_bytes())
+    cache_dir = populate_directory_cache(tmp_path).cache_dir
+
+    conn = sqlite3.connect(cache_dir / "files.db", isolation_level=None)
+    try:
+        conn.execute("BEGIN EXCLUSIVE")
+        assert path in read_layouts_from_cache(cache_dir, [path])
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "pattern, message",
+    [("*.nope", "match the pattern"), ("*.hdf5", "could be read")],
+)
+def test_cache_layouts_cli_errors_when_nothing_cached(
+    tmp_path: Path, pattern: str, message: str
+) -> None:
+    from click.testing import CliRunner
+    from opencosmo.io.cache import cache_layouts_cli
+
+    (tmp_path / "bad.hdf5").write_text("not an hdf5 file")
+    result = CliRunner().invoke(
+        cache_layouts_cli, [str(tmp_path), "--pattern", pattern]
+    )
+
+    assert result.exit_code == 1
+    assert message in result.output
+    assert not (tmp_path / ".opencosmo").exists()
+
+
 def test_populate_directory_cache_rejects_non_directory(tmp_path: Path) -> None:
     from opencosmo.io.cache import populate_directory_cache
 
@@ -367,9 +447,9 @@ def test_shared_cache_is_readable_from_readonly_directory(
     """
     A populated shared cache must be usable once the data dir is read-only.
 
-    Regression test: write_layouts puts the DB in WAL mode, and SQLite cannot
-    open a WAL database even read-only without creating -wal/-shm sidecars, so
-    a published cache silently missed on every lookup.
+    Regression test: SQLite cannot open a WAL database even read-only without
+    creating -wal/-shm sidecars, so a cache published in WAL mode silently
+    missed on every lookup.
     """
     import opencosmo.io.discover as discover_module
     from opencosmo.io.cache import (

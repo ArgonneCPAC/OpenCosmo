@@ -25,3 +25,4 @@ branding
 *.md
 !README.md
 !LICENSE.md
+*.hdf5
