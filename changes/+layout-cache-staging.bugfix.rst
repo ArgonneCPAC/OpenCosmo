@@ -1,1 +1,0 @@
-The ``cache-layouts`` command now builds the shared layout cache in node-local temporary storage and copies it into place once complete, and shared caches are read without SQLite file locks. This fixes failures on network filesystems that do not support locking.
