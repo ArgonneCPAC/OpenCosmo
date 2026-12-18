@@ -4,8 +4,10 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import sys
+import tempfile
 import uuid as uuidlib
 from collections import defaultdict
 from dataclasses import dataclass, replace
@@ -52,9 +54,13 @@ def _sqlite_connection(
             if not cache_db_path.exists():
                 yield None
                 return
+            # Published shared caches are only ever replaced whole, so they can be
+            # read without locks, which some network filesystems do not support.
+            shared = cache_db_path.parent.name == SHARED_CACHE_DIRNAME
+            mode = "immutable=1" if shared else "mode=ro"
             try:
                 conn = sqlite3.connect(
-                    f"file:{cache_db_path}?mode=ro",
+                    f"file:{cache_db_path}?{mode}",
                     uri=True,
                     timeout=30.0,
                 )
@@ -62,7 +68,7 @@ def _sqlite_connection(
                 # A WAL-mode database in a read-only directory cannot be opened
                 # even for reads, because SQLite wants to create -wal/-shm
                 # sidecars. immutable=1 skips that at the cost of assuming no
-                # concurrent writer, which holds for a published shared cache.
+                # concurrent writer.
                 conn = sqlite3.connect(
                     f"file:{cache_db_path}?immutable=1",
                     uri=True,
@@ -243,6 +249,19 @@ def write_layouts(
         return
 
     os.makedirs(cache_dir, exist_ok=True)
+    db_entries = __write_blobs(cache_dir, layouts, root)
+    if not db_entries:
+        return
+
+    with open_cache_db_for_write(cache_dir) as conn:
+        if conn is None:
+            return
+        __insert_db_entries(conn, db_entries)
+
+
+def __write_blobs(
+    cache_dir: Path, layouts: list[FileLayout], root: Path | None
+) -> list[dict[str, object]]:
     db_entries: list[dict[str, object]] = []
     for layout in layouts:
         if layout.error is not None:
@@ -259,21 +278,18 @@ def write_layouts(
             json.dump(blob, f)
         os.replace(tmp_blob_path, final_blob_path)
         db_entries.append(build_db_entry(layout.path, key))
+    return db_entries
 
-    if not db_entries:
-        return
 
+def __insert_db_entries(
+    conn: sqlite3.Connection, db_entries: list[dict[str, object]]
+) -> None:
+    __ensure_cache_tables(conn)
     query = """
         INSERT OR REPLACE INTO files (path, mtime, layout_version)
         VALUES(:path, :mtime, :layout_version)
     """
-
-    with open_cache_db_for_write(cache_dir) as conn:
-        if conn is None:
-            return
-        __ensure_cache_tables(conn)
-        cursor = conn.cursor()
-        cursor.executemany(query, db_entries)
+    conn.executemany(query, db_entries)
 
 
 @click.command(name="cache-layouts")
@@ -286,8 +302,22 @@ def write_layouts(
 )
 @click.option("--pattern", type=str, required=False, default="*.hdf5")
 @click.option("--relative", "-r", is_flag=True)
-def cache_layouts_cli(directory: Path, pattern: str, relative: bool = False):
-    return populate_directory_cache(directory, pattern=pattern, relative_path=relative)
+def cache_layouts_cli(directory: Path, pattern: str, relative: bool = False) -> None:
+    result = populate_directory_cache(
+        directory, pattern=pattern, relative_path=relative
+    )
+    for path, error in result.failed.items():
+        click.echo(f"Skipped {path}: {error}", err=True)
+    if result.cached:
+        return
+    if result.failed:
+        raise click.ClickException(
+            f"None of the {len(result.failed)} files matching '{pattern}' in "
+            f"{directory} could be read. No cache was written."
+        )
+    raise click.ClickException(
+        f"No files in {directory} match the pattern '{pattern}'. No cache was written."
+    )
 
 
 def populate_directory_cache(
@@ -303,6 +333,11 @@ def populate_directory_cache(
     writable. This deliberately bypasses :func:`get_directory_write_cache_dir`
     (which always resolves to the per-user cache) and is the only supported way
     to produce a shared cache.
+
+    The cache is built in node-local temporary storage and copied to its final
+    location only once it is complete, so SQLite never has to lock a file on the
+    (possibly networked) filesystem holding the data. Entries already present in
+    the shared cache are kept. If no files are cached, nothing is written.
 
     Unlike the implicit cache path used by ``discover_all``, failures here are
     reported rather than silently swallowed, and files that fail to discover are
@@ -325,7 +360,8 @@ def populate_directory_cache(
     -------
     PopulateResult
         Counts of cached and skipped files, the failures by path, and the cache
-        directory that was written.
+        directory. ``cached`` and ``failed`` are both empty if no files matched
+        ``pattern``.
 
     Raises
     ------
@@ -333,6 +369,8 @@ def populate_directory_cache(
         If ``directory`` does not exist or is not a directory.
     OSError
         If the shared cache directory cannot be created or written.
+    sqlite3.DatabaseError
+        If an existing shared cache database is corrupt.
     """
     from opencosmo.io.discover import discover_file
 
@@ -341,7 +379,9 @@ def populate_directory_cache(
 
     root = directory.resolve()
     cache_dir = root / SHARED_CACHE_DIRNAME
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    writable_dir = cache_dir if cache_dir.exists() else root
+    if not os.access(writable_dir, os.W_OK | os.X_OK):
+        raise PermissionError(f"Cannot write to directory: {writable_dir}")
 
     paths = sorted(p.resolve() for p in root.glob(pattern) if p.is_file())
 
@@ -354,8 +394,15 @@ def populate_directory_cache(
             continue
         layouts.append(layout)
 
-    write_layouts(cache_dir, layouts, root if relative_path else None)
-    __finalize_shared_db(cache_dir)
+    if layouts:
+        with tempfile.TemporaryDirectory(
+            prefix="opencosmo-cache-", dir=__local_staging_root()
+        ) as staging:
+            staging_dir = Path(staging)
+            __build_shared_cache(
+                staging_dir, cache_dir, layouts, root if relative_path else None
+            )
+            __publish_shared_cache(staging_dir, cache_dir)
 
     return PopulateResult(
         cache_dir=cache_dir,
@@ -364,26 +411,47 @@ def populate_directory_cache(
     )
 
 
-def __finalize_shared_db(cache_dir: Path) -> None:
-    """
-    Checkpoint and leave the shared DB in a form readable from a read-only dir.
+def __local_staging_root() -> Path | None:
+    """Prefer tmpfs: on HPC systems TMPDIR may itself be a network filesystem."""
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK):
+        return shm
+    return None
 
-    ``write_layouts`` puts the database in WAL mode, which is right for the
-    concurrent per-user cache but fatal for a published shared cache: SQLite
-    cannot open a WAL database at all, even read-only, without being able to
-    create ``-wal``/``-shm`` sidecars next to it. Switching back to the rollback
-    journal removes them.
-    """
-    db_path = cache_dir / "files.db"
-    if not db_path.exists():
-        return
-    conn = sqlite3.connect(db_path, timeout=30.0)
-    try:
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+def __build_shared_cache(
+    staging_dir: Path, cache_dir: Path, layouts: list[FileLayout], root: Path | None
+) -> None:
+    # Sidecars left by an interrupted writer are needed to recover its database.
+    for name in ("files.db", "files.db-wal", "files.db-journal"):
+        if (cache_dir / name).is_file():
+            shutil.copyfile(cache_dir / name, staging_dir / name)
+
+    db_entries = __write_blobs(staging_dir, layouts, root)
+    with contextlib.closing(sqlite3.connect(staging_dir / "files.db")) as conn:
+        # A WAL database cannot be opened from a read-only directory.
         conn.execute("PRAGMA journal_mode=DELETE")
-        conn.commit()
-    finally:
-        conn.close()
+        with conn:
+            __insert_db_entries(conn, db_entries)
+
+
+def __publish_shared_cache(staging_dir: Path, cache_dir: Path) -> None:
+    cache_dir.mkdir(exist_ok=True)
+    blob_names = sorted(path.name for path in staging_dir.glob("*.json"))
+    # The database goes last so it never refers to a blob that is not there yet.
+    names = [*blob_names, "files.db"]
+
+    # Copy everything before renaming anything, so a failed copy changes nothing.
+    with tempfile.TemporaryDirectory(prefix=".incoming-", dir=cache_dir) as incoming:
+        incoming_dir = Path(incoming)
+        for name in names:
+            shutil.copyfile(staging_dir / name, incoming_dir / name)
+
+        # SQLite would replay a stale journal into the new database.
+        for suffix in ("-wal", "-shm", "-journal"):
+            (cache_dir / f"files.db{suffix}").unlink(missing_ok=True)
+        for name in names:
+            os.replace(incoming_dir / name, cache_dir / name)
 
 
 @dataclass(frozen=True)
@@ -391,7 +459,7 @@ class PopulateResult:
     """Summary of a :func:`populate_directory_cache` run."""
 
     cache_dir: Path
-    """Directory the shared cache was written to."""
+    """Directory of the shared cache. Not created if no files were cached."""
 
     cached: tuple[Path, ...]
     """Paths successfully discovered and cached, sorted."""
